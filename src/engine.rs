@@ -161,7 +161,6 @@ pub struct Engine {
 /// as in GNU sed (line numbers, hold space and open ranges all reset).
 struct State {
     line_number: usize,
-    is_last_line: bool,
     pattern_space: Vec<u8>,
     /// Whether the line in the pattern space ended with a newline. The last
     /// line of a file may not, and is then written back without one.
@@ -201,7 +200,6 @@ impl State {
     fn new(num_commands: usize) -> Self {
         Self {
             line_number: 0,
-            is_last_line: false,
             pattern_space: Vec::new(),
             chomped: true,
             hold_space: Vec::new(),
@@ -558,7 +556,6 @@ impl Engine {
 
         while let Some(line) = input.read_line()? {
             state.line_number += 1;
-            state.is_last_line = line.is_last;
             state.pattern_space = line.data;
             state.chomped = line.chomped;
             state.filename = line.filename;
@@ -618,7 +615,7 @@ impl Engine {
             let cmd = &self.commands[pc];
 
             if let CompiledCommand::ScopeStart = cmd.command {
-                if self.address_matches(&cmd.address, state, pc)? {
+                if self.address_matches(&cmd.address, state, input, pc)? {
                     pc += 1;
                 } else {
                     pc = self.matching_scope_end(pc) + 1;
@@ -630,7 +627,7 @@ impl Engine {
                 continue;
             }
 
-            if !self.address_matches(&cmd.address, state, pc)? {
+            if !self.address_matches(&cmd.address, state, input, pc)? {
                 pc += 1;
                 continue;
             }
@@ -761,7 +758,7 @@ impl Engine {
             CompiledCommand::Next => {
                 // POSIX: with no next line, quit without starting a new
                 // cycle. GNU auto-prints first, as at any end of cycle.
-                if state.is_last_line {
+                if input.is_last()? {
                     return Ok(Flow::EndCycle);
                 }
                 if !self.quiet {
@@ -772,7 +769,7 @@ impl Engine {
             }
 
             CompiledCommand::NextAppend => {
-                if state.is_last_line {
+                if input.is_last()? {
                     // GNU prints the pattern space when `N` runs out of
                     // input; POSIX (and --posix) deletes it unprinted.
                     return Ok(if self.posix {
@@ -917,7 +914,6 @@ impl Engine {
     fn read_next(&self, state: &mut State, input: &mut Input<'_>, append: bool) -> Result<()> {
         if let Some(line) = input.read_line()? {
             state.line_number += 1;
-            state.is_last_line = line.is_last;
             state.chomped = line.chomped;
             state.filename = line.filename;
             if append {
@@ -954,11 +950,12 @@ impl Engine {
         &self,
         addr: &CompiledAddressRange,
         state: &mut State,
+        input: &mut Input<'_>,
         cmd_index: usize,
     ) -> Result<bool> {
         let raw = match &addr.kind {
             CompiledAddressKind::None => true,
-            CompiledAddressKind::Single(a) => self.addr_matches_line(a, state)?,
+            CompiledAddressKind::Single(a) => self.addr_matches_line(a, state, input)?,
             CompiledAddressKind::Range(start, end) => {
                 match state.range[cmd_index] {
                     RangeState::Active { end_line } => {
@@ -975,7 +972,7 @@ impl Engine {
                             (CompiledAddress::MultipleOf(n), _) => {
                                 (*n == 0 || state.line_number % n == 0, true)
                             }
-                            (e, _) => (self.addr_matches_line(e, state)?, true),
+                            (e, _) => (self.addr_matches_line(e, state, input)?, true),
                         };
                         if ends {
                             state.range[cmd_index] = RangeState::Inactive;
@@ -988,11 +985,11 @@ impl Engine {
                         let zero_start =
                             matches!(start, CompiledAddress::Line(0)) && state.line_number == 1;
                         if zero_start {
-                            if !self.addr_matches_line(end, state)? {
+                            if !self.addr_matches_line(end, state, input)? {
                                 state.range[cmd_index] = RangeState::Active { end_line: None };
                             }
                             true
-                        } else if self.addr_matches_line(start, state)? {
+                        } else if self.addr_matches_line(start, state, input)? {
                             // Per POSIX the end address is not checked on the
                             // start line, except that a line-number end at or
                             // before it closes the range at once.
@@ -1024,10 +1021,15 @@ impl Engine {
         Ok(if addr.negated { !raw } else { raw })
     }
 
-    fn addr_matches_line(&self, addr: &CompiledAddress, state: &mut State) -> Result<bool> {
+    fn addr_matches_line(
+        &self,
+        addr: &CompiledAddress,
+        state: &mut State,
+        input: &mut Input<'_>,
+    ) -> Result<bool> {
         Ok(match addr {
             CompiledAddress::Line(n) => state.line_number == *n,
-            CompiledAddress::Last => state.is_last_line,
+            CompiledAddress::Last => input.is_last()?,
             CompiledAddress::Regex(r) => {
                 let re = self.regex(*r, state)?;
                 re.is_match(&state.pattern_space)
@@ -1143,7 +1145,6 @@ struct Line {
     data: Vec<u8>,
     /// The line ended with the delimiter (only the very last one may not).
     chomped: bool,
-    is_last: bool,
     filename: Vec<u8>,
 }
 
@@ -1161,8 +1162,8 @@ type OpenInput<'r> = (Box<dyn BufRead + 'r>, String, Vec<u8>);
 struct Input<'r> {
     sources: std::collections::VecDeque<Source<'r>>,
     current: Option<OpenInput<'r>>,
+    /// A line read ahead by `is_last`.
     lookahead: Option<RawLine>,
-    primed: bool,
     delimiter: u8,
     /// An input file could not be opened (exit status 2).
     bad_input: bool,
@@ -1174,20 +1175,30 @@ impl<'r> Input<'r> {
             sources: sources.into(),
             current: None,
             lookahead: None,
-            primed: false,
             delimiter,
             bad_input: false,
         }
     }
 
     /// The next raw line from whichever source still has one.
-    fn fetch(&mut self) -> Result<Option<RawLine>> {
+    ///
+    /// `probing` is set when the line is only read ahead to answer "is this
+    /// the last line?" (`$`, `n`, `N`). As in GNU sed, a read error then
+    /// makes the source count as empty instead of ending the run.
+    fn fetch(&mut self, probing: bool) -> Result<Option<RawLine>> {
         loop {
             if let Some((reader, name, name_bytes)) = &mut self.current {
                 let mut buf = Vec::new();
-                let n = reader
-                    .read_until(self.delimiter, &mut buf)
-                    .map_err(|e| Error::Fatal(format!("read error on {name}: {}", strerror(&e))))?;
+                let n = match reader.read_until(self.delimiter, &mut buf) {
+                    Ok(n) => n,
+                    Err(_) if probing => 0,
+                    Err(e) => {
+                        return Err(Error::Fatal(format!(
+                            "read error on {name}: {}",
+                            strerror(&e)
+                        )));
+                    }
+                };
                 if n > 0 {
                     let chomped = buf.last() == Some(&self.delimiter);
                     if chomped {
@@ -1227,20 +1238,25 @@ impl<'r> Input<'r> {
     }
 
     fn read_line(&mut self) -> Result<Option<Line>> {
-        if !self.primed {
-            self.primed = true;
-            self.lookahead = self.fetch()?;
-        }
-        let Some((data, chomped, filename)) = self.lookahead.take() else {
-            return Ok(None);
+        let next = match self.lookahead.take() {
+            Some(line) => Some(line),
+            None => self.fetch(false)?,
         };
-        self.lookahead = self.fetch()?;
-        Ok(Some(Line {
+        Ok(next.map(|(data, chomped, filename)| Line {
             data,
             chomped,
-            is_last: self.lookahead.is_none(),
             filename,
         }))
+    }
+
+    /// Whether the line just read is the last one. Reads ahead only when
+    /// asked, so later files are opened (and their errors reported) only
+    /// when the script needs to know, as in GNU sed.
+    fn is_last(&mut self) -> Result<bool> {
+        if self.lookahead.is_none() {
+            self.lookahead = self.fetch(true)?;
+        }
+        Ok(self.lookahead.is_none())
     }
 }
 
@@ -3103,6 +3119,43 @@ mod tests {
     }
 
     // -- multiple files --
+
+    #[test]
+    fn later_files_are_opened_only_when_needed() {
+        // GNU sed 4.9: the next file is looked at only when `$`, `n` or `N`
+        // needs to know whether this is the last line.
+        let dir = tempfile::tempdir().unwrap();
+        let one = temp_file(dir.path(), "one", "a\n");
+        let missing = dir.path().join("missing");
+        let quiet = || Options {
+            quiet: true,
+            ..Options::default()
+        };
+        // `q` never asks, so the missing file is never opened.
+        assert_eq!(
+            run_files("q", &[&one, &missing], Options::default()),
+            ("a\n".into(), 0)
+        );
+        // `$` asks: the missing file is reported (status 2) and skipped.
+        assert_eq!(
+            run_files("$p", &[&one, &missing], quiet()),
+            ("a\n".into(), 2)
+        );
+        // A read error while only probing counts as an empty file...
+        assert_eq!(
+            run_files("$p", &[&one, dir.path()], quiet()),
+            ("a\n".into(), 0)
+        );
+        // ...but reading the next line from it is fatal, after the output so far.
+        let engine = engine_with("p", Options::default()).unwrap();
+        let mut out = Vec::new();
+        let err = engine
+            .run_to(&[one.clone(), dir.path().to_path_buf()], &mut out)
+            .unwrap_err();
+        assert_eq!(out, b"a\na\n");
+        assert!(err.to_string().contains("read error on"), "{err}");
+        assert_eq!(err.exit_code(), 4);
+    }
 
     #[test]
     fn files_are_one_continuous_stream() {
