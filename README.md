@@ -159,9 +159,12 @@ use sed_rs::Sed;
 // Builder API — configure options, reuse across inputs.
 let mut sed = Sed::new("s/foo/bar/g")?;
 sed.quiet(true);                          // equivalent to -n
+sed.sandbox(true);                        // equivalent to --sandbox: no e, r, w
 
 assert_eq!(sed.eval("foo foo\n")?, "");   // quiet: nothing unless an explicit `p`
 ```
+
+Scripts can run shell commands (`e`, `s///e`) and read or write files (`r`, `R`, `w`, `W`). Use `Sed::sandbox(true)` when the script comes from an untrusted source.
 
 ```rust
 use sed_rs::Sed;

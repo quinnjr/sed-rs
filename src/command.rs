@@ -146,11 +146,13 @@ pub fn parse(script: &str) -> Result<Vec<SedCommand>> {
     parser.parse_script()
 }
 
-/// Whether a script asks for `-n` through its first line: POSIX says a
-/// script whose first two characters are `#n`, followed by a newline or
-/// the end of the script, suppresses the automatic print.
+/// Whether a script asks for `-n` through its first line. POSIX specifies
+/// `#n` alone on the first line; GNU sed (and so this crate) accepts any
+/// script whose first two characters are `#n`.
 pub fn script_requests_quiet(script: &str) -> bool {
-    script == "#n" || script.starts_with("#n\n")
+    // GNU sed 4.9 goes quiet whenever the script starts with `#n`
+    // (`#np` and `#n p` included); the rest of that line is a comment.
+    script.starts_with("#n")
 }
 
 struct Parser {
@@ -415,9 +417,6 @@ impl Parser {
             // `0` starts a range only when a regex ends it (`0,/re/`), so
             // the regex can match on the very first line.
             if matches!(addr1, Address::Line(0)) && !matches!(addr2, Address::Regex { .. }) {
-                return err("invalid usage of line address 0");
-            }
-            if matches!(addr2, Address::Line(0)) {
                 return err("invalid usage of line address 0");
             }
             self.skip_spaces();
@@ -1336,7 +1335,8 @@ mod tests {
         assert!(parse_err("0p").contains("line address 0"));
         assert!(parse_err("0,5p").contains("line address 0"));
         assert!(parse_err("0~0p").contains("line address 0"));
-        assert!(parse_err("1,0p").contains("line address 0"));
+        // GNU: a range may end at line 0 (it then covers only its start).
+        assert!(parse("1,0p").is_ok());
         assert!(parse("0,/x/p").is_ok());
         assert!(parse("0~3p").is_ok());
     }
@@ -1513,7 +1513,8 @@ mod tests {
     fn hash_n_first_line_means_quiet() {
         assert!(script_requests_quiet("#n"));
         assert!(script_requests_quiet("#n\np"));
-        assert!(!script_requests_quiet("#nx\np"));
+        // GNU: any script starting with `#n`.
+        assert!(script_requests_quiet("#nx\np"));
         assert!(!script_requests_quiet(" #n\np"));
         assert!(!script_requests_quiet("p\n#n"));
     }

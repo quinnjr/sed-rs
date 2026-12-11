@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
-use crate::bre::{control_char, parse_escape_value, translate_pattern};
+use crate::bre::{control_char, parse_escape_value, translate_pattern_mode};
 use crate::cli::Options;
 use crate::command::{Address, AddressRange, Command, SedCommand};
 use crate::error::{Error, Result};
@@ -553,6 +553,9 @@ impl Engine {
         ctx: &mut RunCtx,
     ) -> Result<Option<i32>> {
         let mut state = State::new(self.commands.len());
+        // `R` files start over with each separate input (GNU rewinds them
+        // per file under -s/-i); in one continuous stream this runs once.
+        ctx.r_readers.clear();
 
         while let Some(line) = input.read_line()? {
             state.line_number += 1;
@@ -1668,13 +1671,14 @@ impl Compiler {
             }
             return Ok(None);
         }
-        let translated = translate_pattern(pattern, self.extended);
+        let translated = translate_pattern_mode(pattern, self.extended, multiline);
         let re = RegexBuilder::new(&translated)
             .case_insensitive(case_insensitive)
             .multi_line(multiline)
             // In sed the pattern space is one string: `.` matches the
-            // newlines that `N` and `G` put into it.
-            .dot_matches_new_line(true)
+            // newlines that `N` and `G` put into it, except in multi-line
+            // (`M`) mode, where each line is matched on its own (GNU).
+            .dot_matches_new_line(!multiline)
             .build()?;
         self.regexes.push(re);
         Ok(Some(self.regexes.len() - 1))
@@ -2943,6 +2947,31 @@ mod tests {
     }
 
     #[test]
+    fn multiline_mode_keeps_dot_and_negated_classes_on_one_line() {
+        // GNU sed 4.9
+        assert_eq!(run_sed("N;s/.*/X/Mg", "a\nb\n"), "X\nX\n");
+        assert_eq!(run_sed("N;s/a[^x]b/X/M", "a\nb\n"), "a\nb\n");
+        assert_eq!(run_sed_opts("N;/a.b/Mp", "a\nb\n", true), "");
+        assert_eq!(run_sed_opts("N;/a.b/p", "a\nb\n", true), "a\nb\n");
+    }
+
+    #[test]
+    fn range_ending_at_line_zero_covers_its_start() {
+        assert_eq!(run_sed_opts("2,0p", "x\ny\nz\n", true), "y\n");
+        assert_eq!(run_sed_opts("/y/,0p", "x\ny\nz\n", true), "y\n");
+        assert!(script_err("0,0p").to_string().contains("line address 0"));
+    }
+
+    #[test]
+    fn hash_n_prefix_means_quiet() {
+        for script in ["#n", "#np", "#n p", "#nfoo\np"] {
+            assert!(command::script_requests_quiet(script), "{script:?}");
+        }
+        assert!(!command::script_requests_quiet("#N"));
+        assert!(!command::script_requests_quiet(" #n"));
+    }
+
+    #[test]
     fn empty_regex_takes_no_modifiers() {
         assert!(
             script_err("s//x/I")
@@ -3119,6 +3148,32 @@ mod tests {
     }
 
     // -- multiple files --
+
+    #[test]
+    fn r_file_starts_over_for_each_separate_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rf = temp_file(dir.path(), "rf", "R1\nR2\n");
+        let f1 = temp_file(dir.path(), "f1", "1\n");
+        let f2 = temp_file(dir.path(), "f2", "2\n");
+        let script = format!("R {}", rf.display());
+        let separate = Options {
+            separate: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            run_files(&script, &[&f1, &f2], separate),
+            ("1\nR1\n2\nR1\n".into(), 0)
+        );
+        // One continuous stream keeps reading where it left off.
+        assert_eq!(
+            run_files(&script, &[&f1, &f2], Options::default()),
+            ("1\nR1\n2\nR2\n".into(), 0)
+        );
+        // -i too.
+        let engine = engine_with(&script, Options::default()).unwrap();
+        engine.run_in_place(&[f1.clone(), f2.clone()], "").unwrap();
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "2\nR1\n");
+    }
 
     #[test]
     fn later_files_are_opened_only_when_needed() {

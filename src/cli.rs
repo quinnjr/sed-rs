@@ -16,6 +16,9 @@ pub const USAGE: &str = "Usage: sed [OPTION]... {script-only-if-no-other-script}
         sed; pass -E/-r for extended regular expressions (ERE). \
         Backreferences within patterns are not supported.",
     override_usage = "sed [OPTION]... {script-only-if-no-other-script} [input-file]...",
+    // Like getopt, accept a flag given twice (`-n -n`, `-E -r`); for
+    // options with a value, the last one wins.
+    args_override_self = true,
     // GNU getopt accepts any unambiguous prefix of a long option.
     infer_long_args = true,
     max_term_width = 100
@@ -405,6 +408,27 @@ mod tests {
             vec!["sed", "p", "--", "-ifile"]
         );
         assert_eq!(pre(&["sed", "p", "-"]), vec!["sed", "p", "-"]);
+    }
+
+    #[test]
+    fn repeated_flags_are_accepted() {
+        let o = parse_args(args(&[
+            "sed", "-E", "-r", "-n", "--quiet", "-l", "3", "-l", "4", "p",
+        ]))
+        .unwrap();
+        assert!(o.extended_regexp && o.quiet);
+        assert_eq!(o.line_length, Some(4));
+        assert!(
+            parse_args(args(&[
+                "sed",
+                "--sandbox",
+                "--sandbox",
+                "-s",
+                "--separate",
+                "p"
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]

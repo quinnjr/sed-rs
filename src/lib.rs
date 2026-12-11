@@ -133,6 +133,20 @@ impl Sed {
         self
     }
 
+    /// Reject commands that reach outside the input: `e` and the `e` flag
+    /// of `s` (which run shell commands), and `r`, `R`, `w`, `W` and the
+    /// `w` flag of `s` (which read or write files). Equivalent to
+    /// `--sandbox`. Turn this on for any script you don't trust.
+    ///
+    /// ```rust
+    /// let mut sed = sed_rs::Sed::new("s/.*/id/e").unwrap();
+    /// assert!(sed.sandbox(true).eval("x\n").is_err());
+    /// ```
+    pub fn sandbox(&mut self, yes: bool) -> &mut Self {
+        self.options.sandbox = yes;
+        self
+    }
+
     /// Evaluate the script against the given input string and return
     /// the output as a `String`.
     pub fn eval(&self, input: &str) -> Result<String> {
@@ -173,6 +187,10 @@ impl Sed {
 ///
 /// This is the simplest way to use the library. For repeated use with
 /// the same script, prefer [`Sed::new`] to avoid re-parsing.
+///
+/// The script has full sed powers, including running shell commands (`e`,
+/// `s///e`) and reading or writing files (`r`, `w`, ...). For a script
+/// from an untrusted source, use [`Sed`] with [`Sed::sandbox`] instead.
 ///
 /// # Examples
 ///

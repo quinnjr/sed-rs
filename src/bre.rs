@@ -85,7 +85,16 @@ fn push_literal(out: &mut String, c: char) {
 ///   \v \a`, `\cX`, `\dNNN`, `\oNNN`, `\xHH`. Any other escaped character
 ///   is that character, literally.
 /// * Bracket expressions follow POSIX: see [`translate_bracket`].
+#[cfg(test)]
 pub(crate) fn translate_pattern(pattern: &str, extended: bool) -> String {
+    translate_pattern_mode(pattern, extended, false)
+}
+
+/// [`translate_pattern`], for the `M` (multi-line) mode when `multiline`
+/// is set: there, as in GNU sed, a negated bracket expression doesn't
+/// match a newline (and `.` doesn't either, which the regex builder sees
+/// to).
+pub(crate) fn translate_pattern_mode(pattern: &str, extended: bool, multiline: bool) -> String {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut i = 0;
@@ -199,7 +208,7 @@ pub(crate) fn translate_pattern(pattern: &str, extended: bool) -> String {
                 at_subexpr_start = false;
             }
             '[' => {
-                translate_bracket(&chars, &mut i, &mut out);
+                translate_bracket(&chars, &mut i, &mut out, multiline);
                 prev_atom = true;
                 at_subexpr_start = false;
             }
@@ -283,7 +292,7 @@ pub(crate) fn translate_pattern(pattern: &str, extended: bool) -> String {
 ///
 /// A list holding raw bytes above 0x7F (from `\xHH` and friends) is
 /// wrapped in `(?-u:...)` so it matches bytes, as in GNU sed.
-fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String) {
+fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline: bool) {
     // Members that are characters go in a Unicode class; raw bytes (from
     // `\xHH` above 0x7F, or script bytes that aren't UTF-8) go in a separate
     // byte class, since one class can't hold both.
@@ -505,7 +514,10 @@ fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String) {
     if negated {
         // A negated class matches one whole character not listed. Bytes that
         // aren't UTF-8 never match it (as `.` doesn't), so raw-byte members
-        // change nothing.
+        // change nothing. In multi-line mode it doesn't match a newline.
+        if multiline {
+            members.push_str("\\n");
+        }
         if members.is_empty() {
             out.push_str("(?s:.)");
         } else {
@@ -537,6 +549,13 @@ mod tests {
         );
         assert_eq!(translate_pattern(r"[^\xe9]", false), "(?s:.)");
         assert_eq!(translate_pattern(r"[^a\xe9]", false), "[^a]");
+    }
+
+    #[test]
+    fn multiline_negated_class_excludes_newline() {
+        assert_eq!(translate_pattern_mode("[^a]", false, true), r"[^a\n]");
+        assert_eq!(translate_pattern_mode(r"[^\xe9]", false, true), r"[^\n]");
+        assert_eq!(translate_pattern_mode("[^a]", false, false), "[^a]");
     }
 
     #[test]
