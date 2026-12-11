@@ -102,7 +102,7 @@ fn push_literal(out: &mut String, c: char) {
 /// * Bracket expressions follow POSIX: see [`translate_bracket`].
 #[cfg(test)]
 pub(crate) fn translate_pattern(pattern: &str, extended: bool) -> String {
-    translate_pattern_mode(pattern, extended, false).expect("valid pattern")
+    translate_pattern_mode(pattern, extended, false, false).expect("valid pattern")
 }
 
 /// What the last piece of a pattern was, for the repetition rules.
@@ -161,12 +161,14 @@ fn read_interval(chars: &[char], i: usize, bre: bool) -> Option<(String, usize)>
 /// [`translate_pattern`], for the `M` (multi-line) mode when `multiline`
 /// is set: there, as in GNU sed, a negated bracket expression doesn't
 /// match a newline (and `.` doesn't either, which the regex builder sees
-/// to). An error is a pattern GNU rejects that the regex crate would
-/// accept.
+/// to). With `null_data` (-z) as well, neither matches a NUL, the line
+/// separator there. An error is a pattern GNU rejects that the regex crate
+/// would accept.
 pub(crate) fn translate_pattern_mode(
     pattern: &str,
     extended: bool,
     multiline: bool,
+    null_data: bool,
 ) -> Result<String, String> {
     const BAD_REPEAT: &str = "Invalid preceding regular expression";
     let chars: Vec<char> = pattern.chars().collect();
@@ -292,7 +294,7 @@ pub(crate) fn translate_pattern_mode(
                 i += 1;
             }
             '[' => {
-                translate_bracket(&chars, &mut i, &mut out, multiline)?;
+                translate_bracket(&chars, &mut i, &mut out, multiline, null_data)?;
             }
             '(' | ')' | '{' | '}' | '+' | '?' | '|' if !extended => {
                 // Literal in BRE
@@ -376,6 +378,12 @@ pub(crate) fn translate_pattern_mode(
                     i += 1;
                 }
             },
+            // -z with M: `.` matches neither line separator (NUL, and the
+            // newline GNU still excludes).
+            '.' if multiline && null_data => {
+                out.push_str("[^\\n\\x00]");
+                i += 1;
+            }
             '^' | '$' if extended => {
                 out.push(c);
                 i += 1;
@@ -424,6 +432,7 @@ fn translate_bracket(
     i: &mut usize,
     out: &mut String,
     multiline: bool,
+    null_data: bool,
 ) -> Result<(), String> {
     // Members that are characters go in a Unicode class; raw bytes (from
     // `\xHH` above 0x7F, or script bytes that aren't UTF-8) go in a separate
@@ -657,6 +666,9 @@ fn translate_bracket(
         // change nothing. In multi-line mode it doesn't match a newline.
         if multiline {
             members.push_str("\\n");
+            if null_data {
+                members.push_str("\\x00");
+            }
         }
         if members.is_empty() {
             out.push_str("(?s:.)");
@@ -727,22 +739,25 @@ mod tests {
             r"a*\{2\}",
             r"a\{1\}\{2\}",
         ] {
-            assert!(translate_pattern_mode(p, false, false).is_err(), "{p}");
+            assert!(
+                translate_pattern_mode(p, false, false, false).is_err(),
+                "{p}"
+            );
         }
     }
 
     #[test]
     fn multiline_negated_class_excludes_newline() {
         assert_eq!(
-            translate_pattern_mode("[^a]", false, true).unwrap(),
+            translate_pattern_mode("[^a]", false, true, false).unwrap(),
             r"[^a\n]"
         );
         assert_eq!(
-            translate_pattern_mode(r"[^\xe9]", false, true).unwrap(),
+            translate_pattern_mode(r"[^\xe9]", false, true, false).unwrap(),
             r"[^\n]"
         );
         assert_eq!(
-            translate_pattern_mode("[^a]", false, false).unwrap(),
+            translate_pattern_mode("[^a]", false, false, false).unwrap(),
             "[^a]"
         );
     }

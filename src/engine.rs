@@ -252,6 +252,11 @@ impl<W: Write> Output<W> {
         Ok(())
     }
 
+    /// End an unterminated last line with the delimiter.
+    fn terminate(&mut self) -> io::Result<()> {
+        self.prepare()
+    }
+
     /// Write raw bytes.
     fn raw(&mut self, data: &[u8]) -> io::Result<()> {
         self.prepare()?;
@@ -592,6 +597,9 @@ impl Engine {
                                 out.pattern(&state.pattern_space, state.chomped)?;
                             }
                             self.flush_appends(&mut state, out)?;
+                            // GNU's `q` ends the output with a delimiter even
+                            // when the last input line had none (`Q` doesn't).
+                            out.terminate()?;
                         }
                         return Ok(Some(code));
                     }
@@ -734,7 +742,8 @@ impl Engine {
             CompiledCommand::Delete => return Ok(Flow::Delete),
 
             CompiledCommand::DeleteFirstLine => {
-                return match state.pattern_space.iter().position(|&b| b == b'\n') {
+                let delimiter = self.delimiter();
+                return match state.pattern_space.iter().position(|&b| b == delimiter) {
                     Some(pos) => {
                         state.pattern_space.drain(..=pos);
                         // Re-run the script on the remaining pattern space
@@ -751,7 +760,8 @@ impl Engine {
             }
 
             CompiledCommand::PrintFirstLine => {
-                match state.pattern_space.iter().position(|&b| b == b'\n') {
+                let delimiter = self.delimiter();
+                match state.pattern_space.iter().position(|&b| b == delimiter) {
                     Some(pos) => out.line(&state.pattern_space[..pos])?,
                     None => out.pattern(&state.pattern_space, state.chomped)?,
                 }
@@ -763,7 +773,7 @@ impl Engine {
 
             CompiledCommand::List(width) => {
                 let width = width.unwrap_or(self.line_length);
-                let mut listed = list_escape(&state.pattern_space, width);
+                let mut listed = list_escape(&state.pattern_space, width, self.delimiter());
                 listed.push(b'$');
                 out.line(&listed)?;
             }
@@ -800,7 +810,7 @@ impl Engine {
                 state.hold_chomped = state.chomped;
             }
             CompiledCommand::HoldAppend => {
-                state.hold_space.push(b'\n');
+                state.hold_space.push(self.delimiter());
                 state.hold_space.extend_from_slice(&state.pattern_space);
                 state.hold_chomped = state.chomped;
             }
@@ -809,7 +819,7 @@ impl Engine {
                 state.chomped = state.hold_chomped;
             }
             CompiledCommand::GetAppend => {
-                state.pattern_space.push(b'\n');
+                state.pattern_space.push(self.delimiter());
                 state.pattern_space.extend_from_slice(&state.hold_space);
                 state.chomped = state.hold_chomped;
             }
@@ -857,7 +867,8 @@ impl Engine {
             }
             CompiledCommand::WriteFirstLine(w) => {
                 // `W`: write only the first line of the pattern space.
-                match state.pattern_space.iter().position(|&b| b == b'\n') {
+                let delimiter = self.delimiter();
+                match state.pattern_space.iter().position(|&b| b == delimiter) {
                     Some(pos) => self.write_to(ctx, *w, out, &state.pattern_space[..pos], true)?,
                     None => self.write_to(ctx, *w, out, &state.pattern_space, state.chomped)?,
                 }
@@ -872,8 +883,9 @@ impl Engine {
                     .or_insert_with(|| fs::File::open(path).ok().map(io::BufReader::new));
                 if let Some(reader) = reader {
                     let mut line = Vec::new();
-                    if reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                        if line.last() == Some(&b'\n') {
+                    let delimiter = self.delimiter();
+                    if reader.read_until(delimiter, &mut line).unwrap_or(0) > 0 {
+                        if line.last() == Some(&delimiter) {
                             line.pop();
                         }
                         state.append_queue.push(Appended::Line(line));
@@ -930,7 +942,9 @@ impl Engine {
             state.chomped = line.chomped;
             state.filename = line.filename;
             if append {
-                state.pattern_space.push(b'\n');
+                // Lines in the pattern space are joined by the record
+                // delimiter: NUL with -z, as in GNU sed.
+                state.pattern_space.push(self.delimiter());
                 state.pattern_space.extend_from_slice(&line.data);
             } else {
                 state.pattern_space = line.data;
@@ -1549,7 +1563,12 @@ fn apply_sed_replacement(captures: &Captures, parts: &[ReplacePart], output: &mu
                 }
             }
             ReplacePart::Case(op) => match op {
-                CaseOp::Upper | CaseOp::Lower => case.mode = Some(*op),
+                // GNU: `\L`/`\U` replace a pending `\u`/`\l` (`\u\L&` is
+                // all lower case), while `\L\u&` capitalizes.
+                CaseOp::Upper | CaseOp::Lower => {
+                    case.mode = Some(*op);
+                    case.once = None;
+                }
                 CaseOp::UpperNext | CaseOp::LowerNext => case.once = Some(*op),
                 CaseOp::End => {
                     case.mode = None;
@@ -1588,12 +1607,13 @@ fn transliterate(text: &[u8], map: &HashMap<char, char>) -> Vec<u8> {
 /// printable ASCII as it is. Lines
 /// longer than `width - 1` columns are broken with a trailing `\`; a width
 /// of 0 means no wrapping (and 1, as in GNU, breaks before every character).
-fn list_escape(s: &[u8], width: usize) -> Vec<u8> {
+fn list_escape(s: &[u8], width: usize, delimiter: u8) -> Vec<u8> {
     let mut out = Vec::new();
     let mut col = 0usize;
     let mut emit = |out: &mut Vec<u8>, unit: &[u8], cols: usize| {
         if width > 0 && col + cols > width - 1 {
-            out.extend_from_slice(b"\\\n");
+            // The break is a backslash and the record delimiter (GNU).
+            out.extend_from_slice(&[b'\\', delimiter]);
             col = 0;
         }
         out.extend_from_slice(unit);
@@ -1725,13 +1745,14 @@ impl Compiler {
             }
             return Ok(None);
         }
-        let translated =
-            translate_pattern_mode(pattern, self.extended, multiline).map_err(Error::Parse)?;
+        let translated = translate_pattern_mode(pattern, self.extended, multiline, self.null_data)
+            .map_err(Error::Parse)?;
         let re = RegexBuilder::new(&translated)
             .case_insensitive(case_insensitive)
-            // With -z, GNU's `M` no longer anchors `^`/`$` at newlines (but
-            // `.` and `[^...]` still stop at them).
-            .multi_line(multiline && !self.null_data)
+            // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
+            // `.` and `[^...]` stop at both: see translate_pattern_mode).
+            .multi_line(multiline)
+            .line_terminator(if self.null_data { b'\0' } else { b'\n' })
             // In sed the pattern space is one string: `.` matches the
             // newlines that `N` and `G` put into it, except in multi-line
             // (`M`) mode, where each line is matched on its own (GNU).
@@ -2853,7 +2874,8 @@ mod tests {
             "HELLO World\n"
         );
         assert_eq!(run_sed(r"s/.*/\L&/", "MiXeD\n"), "mixed\n");
-        assert_eq!(run_sed(r"s/.*/\u\L&/", "hELLO\n"), "Hello\n");
+        // GNU sed 4.9: `\L` cancels the pending `\u`.
+        assert_eq!(run_sed(r"s/.*/\u\L&/", "hELLO\n"), "hello\n");
         assert_eq!(run_sed(r"s/\w\+/\l&/", "ABC\n"), "aBC\n");
     }
 
@@ -3109,6 +3131,56 @@ mod tests {
         assert_eq!(run_with("s/^/X/Mg", "a\nb\n", z.clone()), "Xa\nb\n");
         assert_eq!(run_with("s/$/X/Mg", "a\nb\n", z.clone()), "a\nb\nX");
         assert_eq!(run_with("s/a.b/X/M", "a\nb\n", z), "a\nb\n");
+    }
+
+    #[test]
+    fn null_data_lines_in_the_pattern_space_are_nul_separated() {
+        let z = || Options {
+            null_data: true,
+            ..Options::default()
+        };
+        let run = |script: &str, input: &str| run_with(script, input, z());
+        // GNU sed 4.9: N, G and H join with NUL; P, D and W split at NUL.
+        assert_eq!(run("$!N;P", "a\nb\0c\0"), "a\nb\0a\nb\0c\0");
+        assert_eq!(run("H;$!d;x", "a\0b\0"), "\0a\0b\0");
+        assert_eq!(run("N;P;D", "a\0b\0c\0"), "a\0b\0c\0");
+        assert_eq!(run("G;l", "a\0b\0"), "a\\000$\0a\0\0b\\000$\0b\0\0");
+        assert_eq!(run("N;l 3", "a\0b\0"), "a\\\0\\000\\\0b$\0a\0b\0");
+        assert_eq!(run(r"N;s/a\nb/X/", "a\0b\0"), "a\0b\0");
+        assert_eq!(run("N;s/a.b/X/", "a\0b\0"), "X\0");
+        // M anchors at NUL; `.` and `[^...]` match neither NUL nor newline.
+        assert_eq!(run("N;s/^/>/Mg", "a\nb\0c\0"), ">a\nb\0>c\0");
+        assert_eq!(run("N;s/$/</Mg", "a\nb\0c\0"), "a\nb<\0c<\0");
+        assert_eq!(run("N;s/a.b/X/M", "a\0b\0"), "a\0b\0");
+        assert_eq!(run("N;s/a[^x]b/X/M", "a\0b\0"), "a\0b\0");
+        // R reads NUL-terminated lines.
+        let dir = tempfile::tempdir().unwrap();
+        let rf = temp_file(dir.path(), "rf", "R1\0R2\0");
+        assert_eq!(
+            run(&format!("R {}", rf.display()), "a\0b\0"),
+            "a\0R1\0b\0R2\0"
+        );
+    }
+
+    #[test]
+    fn q_terminates_an_unterminated_last_line() {
+        // GNU sed 4.9: `q` writes the missing newline, `Q` and `d` don't.
+        assert_eq!(run_sed("q", "a"), "a\n");
+        assert_eq!(run_sed("$q", "a\nb"), "a\nb\n");
+        assert_eq!(run_sed_opts("p;q", "a", true), "a\n");
+        assert_eq!(run_sed("p;Q", "a"), "a");
+        assert_eq!(run_sed("$!d", "a"), "a");
+    }
+
+    #[test]
+    fn case_mode_replaces_a_pending_one_shot() {
+        // GNU sed 4.9
+        assert_eq!(run_sed(r"s/.*/\u\L&/", "ABC\n"), "abc\n");
+        assert_eq!(run_sed(r"s/.*/\l\U&/", "abc\n"), "ABC\n");
+        assert_eq!(run_sed(r"s/\(b\)\(c\)/\u\L\1\2/", "abc\n"), "abc\n");
+        assert_eq!(run_sed(r"s/.*/\L\u&/", "ABC\n"), "Abc\n");
+        assert_eq!(run_sed(r"s/.*/\U\l&/", "abc\n"), "aBC\n");
+        assert_eq!(run_sed(r"s/b/\u&\u&/", "abc\n"), "aBBc\n");
     }
 
     #[test]
