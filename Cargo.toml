@@ -7,7 +7,6 @@ authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 description = "A GNU-compatible sed implementation in Rust, powered by sd's regex engine"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/sed-rs"
-homepage = "https://github.com/quinnjr/sed-rs"
 documentation = "https://docs.rs/sed-rs"
 readme = "README.md"
 categories = ["command-line-utilities", "text-processing"]

@@ -6,28 +6,43 @@
 //   2. Execute all commands
 //   3. Unless -n, print the pattern space
 //   4. Flush any queued output (from a, r, etc.)
+//
+// Everything runs on bytes, not `str`: input need not be UTF-8, and a line
+// keeps every byte it had, `\r` included. Regexes are `regex::bytes`
+// regexes in Unicode mode, so `.` matches a whole UTF-8 character and
+// invalid bytes pass through untouched.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use regex::Regex;
+use regex::bytes::{Captures, Regex, RegexBuilder};
 
-use crate::bre::{parse_escape_value, translate_pattern};
+use crate::bre::{control_char, parse_escape_value, translate_pattern};
 use crate::cli::Options;
 use crate::command::{Address, AddressRange, Command, SedCommand};
 use crate::error::{Error, Result};
+use crate::raw;
+
+/// The default wrap width of the `l` command (GNU's `-l` default).
+const DEFAULT_LINE_LENGTH: usize = 70;
 
 // ---------------------------------------------------------------------------
 // Compiled command representation
 // ---------------------------------------------------------------------------
 
+/// A regex used by an address or `s`: an index into `Engine::regexes`, or
+/// `None` for the empty regex, which means "the last regex used".
+type RegexRef = Option<usize>;
+
 enum CompiledAddress {
     Line(usize),
     Last,
-    Regex(Regex),
+    Regex(RegexRef),
     Step { first: usize, step: usize },
+    Following(usize),
+    MultipleOf(usize),
 }
 
 struct CompiledAddressRange {
@@ -51,26 +66,24 @@ impl CompiledAddressRange {
 }
 
 struct CompiledSubstitute {
-    pattern: Regex,
+    pattern: RegexRef,
     replacement: Vec<ReplacePart>,
     global: bool,
     print: bool,
     nth: Option<usize>,
-    write_file: Option<String>,
+    execute: bool,
+    write_file: Option<usize>,
 }
 
 enum CompiledCommand {
     ScopeStart,
     ScopeEnd,
     Substitute(CompiledSubstitute),
-    Transliterate {
-        from: Vec<char>,
-        to: Vec<char>,
-    },
+    Transliterate(HashMap<char, char>),
     Print,
     PrintFirstLine,
     PrintLineNumber,
-    List,
+    List(Option<usize>),
     Delete,
     DeleteFirstLine,
     Next,
@@ -80,22 +93,22 @@ enum CompiledCommand {
     GetReplace,
     GetAppend,
     Exchange,
-    Append(String),
-    Insert(String),
-    Change(String),
-    #[allow(dead_code)]
-    Label(String),
-    Branch(Option<String>),
-    BranchIfSub(Option<String>),
-    BranchIfNotSub(Option<String>),
-    ReadFile(String),
-    ReadLine(String),
-    WriteFile(String),
-    WriteFirstLine(String),
+    Append(Vec<u8>),
+    Insert(Vec<u8>),
+    Change(Vec<u8>),
+    /// Branches hold their target index (`None` = end of script).
+    Branch(Option<usize>),
+    BranchIfSub(Option<usize>),
+    BranchIfNotSub(Option<usize>),
+    ReadFile(PathBuf),
+    ReadLine(PathBuf),
+    /// Index into `Engine::wfiles`.
+    WriteFile(usize),
+    WriteFirstLine(usize),
     PrintFileName,
     Execute(Option<String>),
-    Quit(Option<i32>),
-    QuitNoprint(Option<i32>),
+    Quit(i32),
+    QuitNoprint(i32),
     ClearPattern,
     Noop,
 }
@@ -112,16 +125,17 @@ struct CompiledSedCommand {
 enum Flow {
     /// Continue to next command
     Continue,
-    /// Restart the cycle — read next line (from `d`)
-    Restart,
-    /// Restart script on current pattern space without reading (from `D`)
+    /// Jump to another command
+    Jump(usize),
+    /// End the cycle normally: auto-print, then flush the append queue
+    EndCycle,
+    /// End the cycle without auto-printing (`d`, `c`)
+    Delete,
+    /// Restart the script on the current pattern space without reading a
+    /// new line (`D`)
     RestartScript,
-    /// Branch to a label or end of script
-    Branch(Option<String>),
-    /// Quit processing
-    Quit(i32),
-    /// Quit without printing
-    QuitNoPrint(i32),
+    /// Stop: `q` (auto-print first) or `Q` (don't)
+    Quit { code: i32, print: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -130,26 +144,57 @@ enum Flow {
 
 pub struct Engine {
     commands: Vec<CompiledSedCommand>,
-    labels: HashMap<String, usize>,
+    regexes: Vec<Regex>,
+    /// Files named by `w`, `W` and `s///w`, opened (and truncated) once per
+    /// run before any input is read, as POSIX requires.
+    wfiles: Vec<String>,
     quiet: bool,
     null_data: bool,
+    separate: bool,
+    unbuffered: bool,
+    posix: bool,
+    follow_symlinks: bool,
+    line_length: usize,
 }
 
-/// Mutable state during execution
+/// Per-stream state. A new one starts for every file in `-s`/`-i` mode,
+/// as in GNU sed (line numbers, hold space and open ranges all reset).
 struct State {
     line_number: usize,
     is_last_line: bool,
-    pattern_space: String,
-    hold_space: String,
-    append_queue: Vec<String>,
+    pattern_space: Vec<u8>,
+    /// Whether the line in the pattern space ended with a newline. The last
+    /// line of a file may not, and is then written back without one.
+    chomped: bool,
+    hold_space: Vec<u8>,
+    /// `chomped` for the hold space: like GNU, the "no final newline" mark
+    /// travels with the text through `h`, `H`, `g`, `G` and `x`.
+    hold_chomped: bool,
+    append_queue: Vec<Appended>,
     last_sub_success: bool,
-    /// Tracks whether each range-addressed command is currently "in range"
-    range_active: Vec<bool>,
+    range: Vec<RangeState>,
     /// Name of the current input file (for the `F` command); "-" for stdin.
-    filename: String,
-    /// Open readers for `R`, keyed by path. `None` means the file could not
-    /// be opened; the entry is cached so we don't retry every cycle.
-    r_readers: HashMap<String, Option<io::Lines<io::BufReader<fs::File>>>>,
+    filename: Vec<u8>,
+    last_regex: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RangeState {
+    Inactive,
+    /// In range. `end_line` is the last line for `addr1,+N`.
+    Active {
+        end_line: Option<usize>,
+    },
+}
+
+/// Output queued for the end of the cycle.
+enum Appended {
+    /// `a` text, written as is.
+    Text(Vec<u8>),
+    /// A line from `R`, written with a newline.
+    Line(Vec<u8>),
+    /// An `r` file, read when the queue is flushed.
+    File(PathBuf),
 }
 
 impl State {
@@ -157,510 +202,752 @@ impl State {
         Self {
             line_number: 0,
             is_last_line: false,
-            pattern_space: String::new(),
-            hold_space: String::new(),
+            pattern_space: Vec::new(),
+            chomped: true,
+            hold_space: Vec::new(),
+            hold_chomped: true,
             append_queue: Vec::new(),
             last_sub_success: false,
-            range_active: vec![false; num_commands],
-            filename: "-".to_string(),
-            r_readers: HashMap::new(),
+            range: vec![RangeState::Inactive; num_commands],
+            filename: b"-".to_vec(),
+            last_regex: None,
         }
+    }
+}
+
+/// State shared by all the streams of one run.
+struct RunCtx {
+    wfiles: Vec<Output<Box<dyn Write>>>,
+    /// Which `wfiles` entries are `/dev/stdout`: written to the main output
+    /// instead, so they interleave with it correctly.
+    wfile_is_stdout: Vec<bool>,
+    /// Open readers for `R`, keyed by path. `None` means the file could not
+    /// be opened; the entry is cached so we don't retry every cycle.
+    r_readers: HashMap<PathBuf, Option<io::BufReader<fs::File>>>,
+    /// An input file could not be read (exit status 2).
+    bad_input: bool,
+}
+
+/// A writer that knows whether the last thing written to it was a line
+/// without its terminator (the last line of input had none). Writing
+/// anything more first supplies the missing terminator, as GNU sed does.
+struct Output<W: Write> {
+    inner: W,
+    missing_newline: bool,
+    delimiter: u8,
+}
+
+impl<W: Write> Output<W> {
+    fn new(inner: W, delimiter: u8) -> Self {
+        Self {
+            inner,
+            missing_newline: false,
+            delimiter,
+        }
+    }
+
+    fn prepare(&mut self) -> io::Result<()> {
+        if self.missing_newline {
+            self.missing_newline = false;
+            self.inner.write_all(&[self.delimiter])?;
+        }
+        Ok(())
+    }
+
+    /// Write raw bytes.
+    fn raw(&mut self, data: &[u8]) -> io::Result<()> {
+        self.prepare()?;
+        self.inner.write_all(data)
+    }
+
+    /// Write a line followed by the record delimiter.
+    fn line(&mut self, data: &[u8]) -> io::Result<()> {
+        self.prepare()?;
+        self.inner.write_all(data)?;
+        self.inner.write_all(&[self.delimiter])
+    }
+
+    /// Write (part of) the pattern space: terminated only if the input line
+    /// was.
+    fn pattern(&mut self, data: &[u8], chomped: bool) -> io::Result<()> {
+        self.prepare()?;
+        self.inner.write_all(data)?;
+        if chomped {
+            self.inner.write_all(&[self.delimiter])
+        } else {
+            self.missing_newline = true;
+            Ok(())
+        }
+    }
+
+    /// Write `i`/`c` text: its trailing newline becomes the record
+    /// delimiter. Empty text writes nothing.
+    fn text(&mut self, text: &[u8]) -> io::Result<()> {
+        match text.strip_suffix(b"\n") {
+            Some(body) => self.line(body),
+            None if text.is_empty() => self.prepare(),
+            None => self.raw(text),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// An I/O error message without Rust's " (os error N)" suffix, the way C's
+/// `strerror` (and so GNU sed) prints it.
+fn strerror(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error ") {
+        Some(i) => s[..i].to_string(),
+        None => s,
     }
 }
 
 impl Engine {
     pub fn new(parsed: Vec<SedCommand>, options: &Options) -> Result<Self> {
-        let (commands, labels) = compile_commands(parsed, options.extended_regexp)?;
-        Ok(Self {
-            commands,
+        let mut compiler = Compiler {
+            extended: options.extended_regexp,
+            sandbox: options.sandbox,
+            commands: Vec::new(),
+            labels: HashMap::new(),
+            regexes: Vec::new(),
+            wfiles: Vec::new(),
+        };
+        compiler.flatten_and_compile(parsed)?;
+        let Compiler {
+            mut commands,
             labels,
+            regexes,
+            wfiles,
+            ..
+        } = compiler;
+        resolve_labels(&mut commands, &labels)?;
+        Ok(Self {
+            commands: commands.into_iter().map(|(cmd, _)| cmd).collect(),
+            regexes,
+            wfiles,
             quiet: options.quiet,
             null_data: options.null_data,
+            separate: options.separate,
+            unbuffered: options.unbuffered,
+            posix: options.posix || std::env::var_os("POSIXLY_CORRECT").is_some(),
+            follow_symlinks: options.follow_symlinks,
+            line_length: options.line_length.unwrap_or(DEFAULT_LINE_LENGTH),
         })
     }
 
-    /// Write a string followed by the appropriate line terminator
-    /// (NUL in -z mode, newline otherwise).
-    fn write_line<W: Write>(&self, writer: &mut W, s: &str) -> Result<()> {
-        write!(writer, "{}", s)?;
-        if self.null_data {
-            writer.write_all(b"\0")?;
-        } else {
-            writer.write_all(b"\n")?;
+    fn delimiter(&self) -> u8 {
+        if self.null_data { b'\0' } else { b'\n' }
+    }
+
+    /// Open the `w` files for a run. `/dev/stdout` is the main output
+    /// unless `stdout_is_output` is false (in-place editing), when it is the
+    /// real standard output.
+    fn open_run(&self, stdout_is_output: bool) -> Result<RunCtx> {
+        let mut wfiles: Vec<Output<Box<dyn Write>>> = Vec::new();
+        let mut wfile_is_stdout = Vec::new();
+        for name in &self.wfiles {
+            let (writer, is_stdout): (Box<dyn Write>, bool) = match name.as_str() {
+                "/dev/stdout" if stdout_is_output => (Box::new(io::sink()), true),
+                "/dev/stdout" => (Box::new(io::stdout()), false),
+                "/dev/stderr" => (Box::new(io::stderr()), false),
+                path => {
+                    let file = fs::File::create(raw::to_os_string(path)).map_err(|e| {
+                        Error::Fatal(format!("couldn't open file {path}: {}", strerror(&e)))
+                    })?;
+                    (Box::new(io::BufWriter::new(file)), false)
+                }
+            };
+            wfiles.push(Output::new(writer, self.delimiter()));
+            wfile_is_stdout.push(is_stdout);
+        }
+        Ok(RunCtx {
+            wfiles,
+            wfile_is_stdout,
+            r_readers: HashMap::new(),
+            bad_input: false,
+        })
+    }
+
+    fn close_run(ctx: &mut RunCtx) -> Result<()> {
+        for w in &mut ctx.wfiles {
+            w.flush()?;
         }
         Ok(())
     }
 
     /// Process files (or stdin if empty) and write results to stdout.
-    pub fn run(&self, files: &[std::path::PathBuf]) -> Result<()> {
+    /// `-` names standard input. Returns the exit status: the `q`/`Q` exit
+    /// code if one was given, else 2 if an input file couldn't be read,
+    /// else 0.
+    pub fn run(&self, files: &[PathBuf]) -> Result<i32> {
         let stdout = io::stdout();
-        let mut out = io::BufWriter::new(stdout.lock());
+        self.run_to(files, io::BufWriter::new(stdout.lock()))
+    }
 
-        if files.is_empty() {
-            let stdin = io::stdin();
-            let reader = stdin.lock();
-            self.process_stream(reader, &mut out)?;
+    /// [`run`](Self::run), writing to `writer` instead of standard output.
+    pub(crate) fn run_to<W: Write>(&self, files: &[PathBuf], writer: W) -> Result<i32> {
+        let mut out = Output::new(writer, self.delimiter());
+        let mut ctx = self.open_run(true)?;
+
+        let sources: Vec<Source> = if files.is_empty() {
+            vec![Source::Stdin]
         } else {
-            for path in files {
-                if !path.exists() {
-                    eprintln!(
-                        "sed: can't read {}: No such file or directory",
-                        path.display()
-                    );
-                    continue;
+            files
+                .iter()
+                .map(|p| {
+                    if p.as_os_str() == "-" {
+                        Source::Stdin
+                    } else {
+                        Source::Path(p.clone())
+                    }
+                })
+                .collect()
+        };
+
+        let mut quit = None;
+        if self.separate {
+            for source in sources {
+                let mut input = Input::new(vec![source], self.delimiter());
+                let result = self.process_input(&mut input, &mut out, &mut ctx);
+                ctx.bad_input |= input.bad_input;
+                quit = result?;
+                if quit.is_some() {
+                    break;
                 }
-                let file = fs::File::open(path)?;
-                let reader = io::BufReader::new(file);
-                self.process_named(reader, &mut out, &path.display().to_string())?;
             }
+        } else {
+            let mut input = Input::new(sources, self.delimiter());
+            let result = self.process_input(&mut input, &mut out, &mut ctx);
+            ctx.bad_input |= input.bad_input;
+            quit = result?;
         }
 
         out.flush()?;
-        Ok(())
+        Self::close_run(&mut ctx)?;
+        Ok(exit_status(quit, ctx.bad_input))
     }
 
-    /// Process files in-place, optionally creating backups.
-    pub fn run_in_place(&self, files: &[std::path::PathBuf], backup_suffix: &str) -> Result<()> {
+    /// Process files in-place, optionally creating backups. A `*` in the
+    /// suffix is replaced by the file's name, so `-i 'bak/*'` keeps the
+    /// backups in a `bak` directory beside the file. Returns the exit status
+    /// as [`run`](Self::run) does.
+    pub fn run_in_place(
+        &self,
+        files: &[PathBuf],
+        backup_suffix: impl AsRef<std::ffi::OsStr>,
+    ) -> Result<i32> {
+        let backup_suffix = backup_suffix.as_ref();
+        let mut ctx = self.open_run(false)?;
+        let mut quit = None;
         for path in files {
-            if !path.exists() {
-                eprintln!(
-                    "sed: can't read {}: No such file or directory",
+            let file = match fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("sed: can't read {}: {}", path.display(), strerror(&e));
+                    ctx.bad_input = true;
+                    continue;
+                }
+            };
+            // Without --follow-symlinks a symlink is replaced by the edited
+            // file, as in GNU sed; with it, the file it points to is edited.
+            let target = if self.follow_symlinks {
+                fs::canonicalize(path)?
+            } else {
+                path.clone()
+            };
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(Error::Fatal(format!(
+                    "couldn't edit {}: not a regular file",
                     path.display()
-                );
-                continue;
+                )));
             }
 
-            // Read the file
-            let file = fs::File::open(path)?;
-            let reader = io::BufReader::new(file);
-            let mut output = Vec::new();
+            let dir = match target.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let temp = tempfile::NamedTempFile::new_in(&dir)?;
+            copy_owner_and_mode(&metadata, temp.as_file());
+
+            let name = path.display().to_string();
+            let mut input = Input::new(
+                vec![Source::Reader(
+                    Box::new(io::BufReader::new(file)),
+                    name,
+                    raw::path_bytes(path),
+                )],
+                self.delimiter(),
+            );
             {
-                let mut cursor = io::Cursor::new(&mut output);
-                self.process_named(reader, &mut cursor, &path.display().to_string())?;
+                let mut out = Output::new(io::BufWriter::new(temp.as_file()), self.delimiter());
+                quit = self.process_input(&mut input, &mut out, &mut ctx)?;
+                out.flush()?;
             }
 
-            // Create backup if suffix is non-empty
             if !backup_suffix.is_empty() {
-                let backup_path = format!("{}{}", path.display(), backup_suffix);
-                fs::copy(path, &backup_path)?;
+                let backup = dir.join(backup_name(&target, backup_suffix));
+                fs::rename(&target, &backup).map_err(|e| {
+                    Error::Fatal(format!(
+                        "cannot rename {}: {}",
+                        target.display(),
+                        strerror(&e)
+                    ))
+                })?;
             }
+            temp.persist(&target)?;
 
-            // Write atomically using tempfile (adapted from sd)
-            write_atomic(path, &output)?;
+            if quit.is_some() {
+                break;
+            }
         }
-        Ok(())
+        Self::close_run(&mut ctx)?;
+        Ok(exit_status(quit, ctx.bad_input))
     }
 
     /// Process input from a buffered reader and write output to a writer.
     ///
     /// This is the core sed execution loop. It reads lines (or NUL-delimited
     /// records in `-z` mode), applies the compiled commands, and writes the
-    /// results.
-    pub fn process_stream<R: BufRead, W: Write>(&self, reader: R, writer: &mut W) -> Result<()> {
+    /// results. A `q`/`Q` stops processing; its exit code is not reported
+    /// here (see [`run`](Self::run)).
+    pub fn process_stream<'a, R: BufRead + 'a, W: Write>(
+        &self,
+        reader: R,
+        writer: &mut W,
+    ) -> Result<()> {
         self.process_named(reader, writer, "-")
     }
 
-    /// Like [`process_stream`], but records the input file name so the `F`
-    /// command can report it.
-    fn process_named<R: BufRead, W: Write>(
+    /// Like [`process_stream`](Self::process_stream), but records the input
+    /// file name so the `F` command can report it.
+    fn process_named<'a, R: BufRead + 'a, W: Write>(
         &self,
         reader: R,
         writer: &mut W,
         filename: &str,
     ) -> Result<()> {
-        let mut line_reader = LineReader::new(reader, self.null_data);
-        let mut state = State::new(self.commands.len());
-        state.filename = filename.to_string();
+        let mut ctx = self.open_run(true)?;
+        let mut input = Input::new(
+            vec![Source::Reader(
+                Box::new(reader),
+                filename.to_string(),
+                filename.as_bytes().to_vec(),
+            )],
+            self.delimiter(),
+        );
+        let mut out = Output::new(writer, self.delimiter());
+        self.process_input(&mut input, &mut out, &mut ctx)?;
+        out.flush()?;
+        Self::close_run(&mut ctx)?;
+        Ok(())
+    }
 
-        while let Some((line, is_last)) = line_reader.read_line()? {
+    /// Run the script over one input stream. Returns `Some(code)` if a
+    /// `q`/`Q` stopped it.
+    fn process_input<W: Write>(
+        &self,
+        input: &mut Input<'_>,
+        out: &mut Output<W>,
+        ctx: &mut RunCtx,
+    ) -> Result<Option<i32>> {
+        let mut state = State::new(self.commands.len());
+
+        while let Some(line) = input.read_line()? {
             state.line_number += 1;
-            state.is_last_line = is_last;
-            state.pattern_space = line;
-            state.append_queue.clear();
+            state.is_last_line = line.is_last;
+            state.pattern_space = line.data;
+            state.chomped = line.chomped;
+            state.filename = line.filename;
 
             // Inner loop: allows `D` to re-run the script on the
             // remaining pattern space without reading a new input line.
             loop {
-                match self.execute_all(&mut state, &mut line_reader, writer)? {
-                    Flow::Restart => {
-                        // `d` command: skip printing, flush appends,
-                        // break to read next line
-                        self.flush_appends(&state, writer)?;
+                match self.execute_all(&mut state, input, out, ctx)? {
+                    Flow::Delete => {
+                        self.flush_appends(&mut state, out)?;
                         break;
                     }
                     Flow::RestartScript => {
-                        // `D` command: re-run the script on the
-                        // remaining pattern space (no new read)
-                        state.append_queue.clear();
+                        // GNU keeps the append queue: it is written at the
+                        // next read (`n`/`N`) or end of cycle.
                         continue;
                     }
-                    Flow::Quit(code) => {
-                        // Print pattern space then quit
-                        if !self.quiet {
-                            self.write_line(writer, &state.pattern_space)?;
+                    Flow::Quit { code, print } => {
+                        if print {
+                            if !self.quiet {
+                                out.pattern(&state.pattern_space, state.chomped)?;
+                            }
+                            self.flush_appends(&mut state, out)?;
                         }
-                        self.flush_appends(&state, writer)?;
-                        if code != 0 {
-                            std::process::exit(code);
-                        }
-                        return Ok(());
+                        return Ok(Some(code));
                     }
-                    Flow::QuitNoPrint(code) => {
-                        if code != 0 {
-                            std::process::exit(code);
-                        }
-                        return Ok(());
-                    }
-                    Flow::Continue | Flow::Branch(_) => {
+                    Flow::EndCycle | Flow::Continue | Flow::Jump(_) => {
                         if !self.quiet {
-                            self.write_line(writer, &state.pattern_space)?;
+                            out.pattern(&state.pattern_space, state.chomped)?;
                         }
-                        self.flush_appends(&state, writer)?;
+                        self.flush_appends(&mut state, out)?;
                         break;
                     }
                 }
             }
+            if self.unbuffered {
+                out.flush()?;
+            }
         }
 
-        Ok(())
+        Ok(None)
     }
 
-    fn execute_all<R: BufRead, W: Write>(
+    fn execute_all<W: Write>(
         &self,
         state: &mut State,
-        line_reader: &mut LineReader<R>,
-        writer: &mut W,
+        input: &mut Input<'_>,
+        out: &mut Output<W>,
+        ctx: &mut RunCtx,
     ) -> Result<Flow> {
         let mut pc: usize = 0;
-        let mut scope_depth: usize = 0;
-        let mut skip_depth: Option<usize> = None;
 
-        // Reset sub success flag at start of each cycle
+        // The `t` flag is reset when a new line of input is read.
         state.last_sub_success = false;
 
         while pc < self.commands.len() {
             let cmd = &self.commands[pc];
 
-            // -- Scope tracking --
-            if let Some(sd) = skip_depth {
-                match &cmd.command {
-                    CompiledCommand::ScopeStart => {
-                        scope_depth += 1;
-                    }
-                    CompiledCommand::ScopeEnd => {
-                        if scope_depth == sd {
-                            skip_depth = None;
-                        }
-                        scope_depth = scope_depth.saturating_sub(1);
-                    }
-                    _ => {}
+            if let CompiledCommand::ScopeStart = cmd.command {
+                if self.address_matches(&cmd.address, state, pc)? {
+                    pc += 1;
+                } else {
+                    pc = self.matching_scope_end(pc) + 1;
                 }
+                continue;
+            }
+            if let CompiledCommand::ScopeEnd = cmd.command {
                 pc += 1;
                 continue;
             }
 
-            match &cmd.command {
-                CompiledCommand::ScopeStart => {
-                    scope_depth += 1;
-                    if !self.address_matches(&cmd.address, state, pc) {
-                        skip_depth = Some(scope_depth);
-                    }
-                    pc += 1;
-                    continue;
-                }
-                CompiledCommand::ScopeEnd => {
-                    scope_depth = scope_depth.saturating_sub(1);
-                    pc += 1;
-                    continue;
-                }
-                _ => {}
-            }
-
-            // Check if this command's address matches
-            if !self.address_matches(&cmd.address, state, pc) {
+            if !self.address_matches(&cmd.address, state, pc)? {
                 pc += 1;
                 continue;
             }
 
-            // Execute the command
-            let flow = self.execute_one(&cmd.command, state, line_reader, writer)?;
+            // `c` on a range prints its text once, at the end of the range.
+            let in_open_range = matches!(cmd.address.kind, CompiledAddressKind::Range(..))
+                && !cmd.address.negated
+                && state.range[pc] != RangeState::Inactive;
 
-            match flow {
-                Flow::Continue => {
-                    pc += 1;
-                }
-                Flow::Restart => return Ok(Flow::Restart),
-                Flow::RestartScript => return Ok(Flow::RestartScript),
-                Flow::Quit(c) => return Ok(Flow::Quit(c)),
-                Flow::QuitNoPrint(c) => return Ok(Flow::QuitNoPrint(c)),
-                Flow::Branch(ref label) => {
-                    if let Some(name) = label {
-                        if let Some(&target) = self.labels.get(name) {
-                            pc = target;
-                            continue;
-                        }
-                    }
-                    // Branch to end of script
-                    return Ok(Flow::Continue);
-                }
+            match self.execute_one(&cmd.command, in_open_range, state, input, out, ctx)? {
+                Flow::Continue => pc += 1,
+                Flow::Jump(target) => pc = target,
+                flow => return Ok(flow),
             }
         }
 
-        Ok(Flow::Continue)
+        Ok(Flow::EndCycle)
     }
 
-    fn execute_one<R: BufRead, W: Write>(
+    /// The index of the `ScopeEnd` matching the `ScopeStart` at `start`.
+    fn matching_scope_end(&self, start: usize) -> usize {
+        let mut depth = 0usize;
+        for (i, cmd) in self.commands.iter().enumerate().skip(start) {
+            match cmd.command {
+                CompiledCommand::ScopeStart => depth += 1,
+                CompiledCommand::ScopeEnd => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.commands.len()
+    }
+
+    /// Resolve a regex reference, recording it as the last regex used.
+    fn regex(&self, r: RegexRef, state: &mut State) -> Result<&Regex> {
+        let index = match r {
+            Some(i) => i,
+            None => state
+                .last_regex
+                .ok_or_else(|| Error::Parse("no previous regular expression".into()))?,
+        };
+        state.last_regex = Some(index);
+        Ok(&self.regexes[index])
+    }
+
+    fn execute_one<W: Write>(
         &self,
         command: &CompiledCommand,
+        in_open_range: bool,
         state: &mut State,
-        line_reader: &mut LineReader<R>,
-        writer: &mut W,
+        input: &mut Input<'_>,
+        out: &mut Output<W>,
+        ctx: &mut RunCtx,
     ) -> Result<Flow> {
         match command {
             CompiledCommand::Substitute(sub) => {
-                let (result, matched) = apply_substitution(
-                    &sub.pattern,
+                let regex = self.regex(sub.pattern, state)?;
+                if let Some(result) = apply_substitution(
+                    regex,
                     &state.pattern_space,
                     &sub.replacement,
                     sub.global,
                     sub.nth,
-                );
-                if matched {
+                ) {
                     state.pattern_space = result;
                     state.last_sub_success = true;
+                    if sub.execute {
+                        let output = run_shell(&state.pattern_space)?;
+                        state.pattern_space = output;
+                        if state.pattern_space.last() == Some(&b'\n') {
+                            state.pattern_space.pop();
+                        }
+                    }
                     if sub.print {
-                        self.write_line(writer, &state.pattern_space)?;
+                        out.pattern(&state.pattern_space, state.chomped)?;
                     }
-                    if let Some(ref path) = sub.write_file {
-                        let mut f = fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(path)?;
-                        writeln!(f, "{}", state.pattern_space)?;
+                    if let Some(w) = sub.write_file {
+                        self.write_to(ctx, w, out, &state.pattern_space, state.chomped)?;
                     }
                 }
             }
 
-            CompiledCommand::Transliterate { from, to } => {
-                let mut new = String::with_capacity(state.pattern_space.len());
-                for c in state.pattern_space.chars() {
-                    if let Some(pos) = from.iter().position(|&f| f == c) {
-                        new.push(to[pos]);
-                    } else {
-                        new.push(c);
-                    }
-                }
-                state.pattern_space = new;
+            CompiledCommand::Transliterate(map) => {
+                state.pattern_space = transliterate(&state.pattern_space, map);
             }
 
-            CompiledCommand::Delete => return Ok(Flow::Restart),
+            CompiledCommand::Delete => return Ok(Flow::Delete),
 
             CompiledCommand::DeleteFirstLine => {
-                if let Some(pos) = state.pattern_space.find('\n') {
-                    state.pattern_space = state.pattern_space[pos + 1..].to_string();
-                    // Re-run the script on the remaining pattern space
-                    // without reading a new input line
-                    return Ok(Flow::RestartScript);
-                } else {
-                    // No newline: same as `d` — discard and read next
-                    return Ok(Flow::Restart);
-                }
+                return match state.pattern_space.iter().position(|&b| b == b'\n') {
+                    Some(pos) => {
+                        state.pattern_space.drain(..=pos);
+                        // Re-run the script on the remaining pattern space
+                        // without reading a new input line
+                        Ok(Flow::RestartScript)
+                    }
+                    // No newline: same as `d`
+                    None => Ok(Flow::Delete),
+                };
             }
 
             CompiledCommand::Print => {
-                self.write_line(writer, &state.pattern_space)?;
+                out.pattern(&state.pattern_space, state.chomped)?;
             }
 
             CompiledCommand::PrintFirstLine => {
-                if let Some(pos) = state.pattern_space.find('\n') {
-                    self.write_line(writer, &state.pattern_space[..pos])?;
-                } else {
-                    self.write_line(writer, &state.pattern_space)?;
+                match state.pattern_space.iter().position(|&b| b == b'\n') {
+                    Some(pos) => out.line(&state.pattern_space[..pos])?,
+                    None => out.pattern(&state.pattern_space, state.chomped)?,
                 }
             }
 
             CompiledCommand::PrintLineNumber => {
-                self.write_line(writer, &state.line_number.to_string())?;
+                out.line(state.line_number.to_string().as_bytes())?;
             }
 
-            CompiledCommand::List => {
-                // Print pattern space with non-printing chars shown
-                let listed = list_escape(&state.pattern_space);
-                self.write_line(writer, &format!("{}$", listed))?;
+            CompiledCommand::List(width) => {
+                let width = width.unwrap_or(self.line_length);
+                let mut listed = list_escape(&state.pattern_space, width);
+                listed.push(b'$');
+                out.line(&listed)?;
             }
 
             CompiledCommand::Next => {
-                // Print current pattern space (if not -n)
+                // POSIX: with no next line, quit without starting a new
+                // cycle. GNU auto-prints first, as at any end of cycle.
+                if state.is_last_line {
+                    return Ok(Flow::EndCycle);
+                }
                 if !self.quiet {
-                    self.write_line(writer, &state.pattern_space)?;
+                    out.pattern(&state.pattern_space, state.chomped)?;
                 }
-                self.flush_appends(state, writer)?;
-
-                // Read next line
-                if let Some((line, is_last)) = line_reader.read_line()? {
-                    state.line_number += 1;
-                    state.is_last_line = is_last;
-                    state.pattern_space = line;
-                } else {
-                    // No more input — we already printed, so exit
-                    // without the auto-print at end of cycle
-                    return Ok(Flow::QuitNoPrint(0));
-                }
+                self.flush_appends(state, out)?;
+                self.read_next(state, input, false)?;
             }
 
             CompiledCommand::NextAppend => {
-                if let Some((line, is_last)) = line_reader.read_line()? {
-                    state.line_number += 1;
-                    state.is_last_line = is_last;
-                    state.pattern_space.push('\n');
-                    state.pattern_space.push_str(&line);
-                } else {
-                    // Default: print and quit if no more input
-                    if !self.quiet {
-                        self.write_line(writer, &state.pattern_space)?;
-                    }
-                    return Ok(Flow::QuitNoPrint(0));
+                if state.is_last_line {
+                    // GNU prints the pattern space when `N` runs out of
+                    // input; POSIX (and --posix) deletes it unprinted.
+                    return Ok(if self.posix {
+                        Flow::Delete
+                    } else {
+                        Flow::EndCycle
+                    });
                 }
+                self.flush_appends(state, out)?;
+                self.read_next(state, input, true)?;
             }
 
             CompiledCommand::HoldReplace => {
-                state.hold_space = state.pattern_space.clone();
+                state.hold_space.clone_from(&state.pattern_space);
+                state.hold_chomped = state.chomped;
             }
             CompiledCommand::HoldAppend => {
-                state.hold_space.push('\n');
-                state.hold_space.push_str(&state.pattern_space);
+                state.hold_space.push(b'\n');
+                state.hold_space.extend_from_slice(&state.pattern_space);
+                state.hold_chomped = state.chomped;
             }
             CompiledCommand::GetReplace => {
-                state.pattern_space = state.hold_space.clone();
+                state.pattern_space.clone_from(&state.hold_space);
+                state.chomped = state.hold_chomped;
             }
             CompiledCommand::GetAppend => {
-                state.pattern_space.push('\n');
-                let hold = state.hold_space.clone();
-                state.pattern_space.push_str(&hold);
+                state.pattern_space.push(b'\n');
+                state.pattern_space.extend_from_slice(&state.hold_space);
+                state.chomped = state.hold_chomped;
             }
             CompiledCommand::Exchange => {
                 std::mem::swap(&mut state.pattern_space, &mut state.hold_space);
+                std::mem::swap(&mut state.chomped, &mut state.hold_chomped);
             }
 
             CompiledCommand::Append(text) => {
-                state.append_queue.push(text.clone());
+                state.append_queue.push(Appended::Text(text.clone()));
             }
             CompiledCommand::Insert(text) => {
-                self.write_line(writer, text)?;
+                out.text(text)?;
             }
             CompiledCommand::Change(text) => {
-                // Output the replacement text, then restart the cycle
-                // (skipping the auto-print of the pattern space)
-                self.write_line(writer, text)?;
-                return Ok(Flow::Restart);
+                // On a range the text replaces the whole range, so it is
+                // printed once, when the range ends.
+                if !in_open_range {
+                    out.text(text)?;
+                }
+                return Ok(Flow::Delete);
             }
 
-            CompiledCommand::Branch(label) => {
-                return Ok(Flow::Branch(label.clone()));
+            CompiledCommand::Branch(target) => {
+                return Ok(branch(*target));
             }
-            CompiledCommand::BranchIfSub(label) => {
+            CompiledCommand::BranchIfSub(target) => {
                 if state.last_sub_success {
                     state.last_sub_success = false;
-                    return Ok(Flow::Branch(label.clone()));
+                    return Ok(branch(*target));
                 }
             }
-            CompiledCommand::BranchIfNotSub(label) => {
+            CompiledCommand::BranchIfNotSub(target) => {
                 if !state.last_sub_success {
-                    state.last_sub_success = false;
-                    return Ok(Flow::Branch(label.clone()));
+                    return Ok(branch(*target));
                 }
+                state.last_sub_success = false;
             }
 
             CompiledCommand::ReadFile(path) => {
-                if let Ok(content) = fs::read_to_string(path) {
-                    state.append_queue.push(content.trim_end().to_string());
-                }
+                state.append_queue.push(Appended::File(path.clone()));
             }
-            CompiledCommand::WriteFile(path) => {
-                let mut f = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?;
-                writeln!(f, "{}", state.pattern_space)?;
+            CompiledCommand::WriteFile(w) => {
+                self.write_to(ctx, *w, out, &state.pattern_space, state.chomped)?;
             }
-            CompiledCommand::WriteFirstLine(path) => {
+            CompiledCommand::WriteFirstLine(w) => {
                 // `W`: write only the first line of the pattern space.
-                let first = match state.pattern_space.find('\n') {
-                    Some(pos) => &state.pattern_space[..pos],
-                    None => &state.pattern_space,
-                };
-                let mut f = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?;
-                writeln!(f, "{}", first)?;
+                match state.pattern_space.iter().position(|&b| b == b'\n') {
+                    Some(pos) => self.write_to(ctx, *w, out, &state.pattern_space[..pos], true)?,
+                    None => self.write_to(ctx, *w, out, &state.pattern_space, state.chomped)?,
+                }
             }
             CompiledCommand::ReadLine(path) => {
                 // `R`: queue one line from the file per cycle. The reader
                 // is opened lazily and advanced on each invocation; when
                 // the file is exhausted the command does nothing.
-                let line = {
-                    let reader = state.r_readers.entry(path.clone()).or_insert_with(|| {
-                        fs::File::open(path)
-                            .ok()
-                            .map(|f| io::BufReader::new(f).lines())
-                    });
-                    reader
-                        .as_mut()
-                        .and_then(|lines| lines.next())
-                        .and_then(|r| r.ok())
-                };
-                if let Some(line) = line {
-                    state.append_queue.push(line);
+                let reader = ctx
+                    .r_readers
+                    .entry(path.clone())
+                    .or_insert_with(|| fs::File::open(path).ok().map(io::BufReader::new));
+                if let Some(reader) = reader {
+                    let mut line = Vec::new();
+                    if reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                        if line.last() == Some(&b'\n') {
+                            line.pop();
+                        }
+                        state.append_queue.push(Appended::Line(line));
+                    }
                 }
             }
             CompiledCommand::PrintFileName => {
-                self.write_line(writer, &state.filename)?;
+                out.line(&state.filename)?;
             }
-            CompiledCommand::Execute(cmd) => {
-                let to_run = match cmd {
-                    Some(c) => c.clone(),
-                    None => state.pattern_space.clone(),
-                };
-                let output = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&to_run)
-                    .output()?;
-                let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                match cmd {
-                    None => {
-                        // `e` with no argument: replace the pattern space
-                        // with the command output, dropping one trailing
-                        // newline.
-                        if stdout.ends_with('\n') {
-                            stdout.pop();
-                        }
-                        state.pattern_space = stdout;
-                    }
-                    Some(_) => {
-                        // `e command`: send the output to the stream as-is.
-                        write!(writer, "{}", stdout)?;
-                    }
+            CompiledCommand::Execute(cmd) => match cmd {
+                // `e command`: send the output to the stream as-is.
+                Some(c) => {
+                    let output = run_shell(&raw::encode(c))?;
+                    out.raw(&output)?;
                 }
-            }
+                // `e` with no argument: replace the pattern space with the
+                // output of running it, dropping one trailing newline.
+                None => {
+                    let mut output = run_shell(&state.pattern_space)?;
+                    if output.last() == Some(&b'\n') {
+                        output.pop();
+                    }
+                    state.pattern_space = output;
+                }
+            },
 
             CompiledCommand::Quit(code) => {
-                return Ok(Flow::Quit(code.unwrap_or(0)));
+                return Ok(Flow::Quit {
+                    code: *code,
+                    print: true,
+                });
             }
             CompiledCommand::QuitNoprint(code) => {
-                return Ok(Flow::QuitNoPrint(code.unwrap_or(0)));
+                return Ok(Flow::Quit {
+                    code: *code,
+                    print: false,
+                });
             }
             CompiledCommand::ClearPattern => {
                 state.pattern_space.clear();
             }
 
-            CompiledCommand::Label(_)
-            | CompiledCommand::Noop
-            | CompiledCommand::ScopeStart
-            | CompiledCommand::ScopeEnd => {}
+            CompiledCommand::Noop | CompiledCommand::ScopeStart | CompiledCommand::ScopeEnd => {}
         }
 
         Ok(Flow::Continue)
+    }
+
+    /// Read the next line for `n` (replace) or `N` (append). The caller has
+    /// checked that there is one.
+    fn read_next(&self, state: &mut State, input: &mut Input<'_>, append: bool) -> Result<()> {
+        if let Some(line) = input.read_line()? {
+            state.line_number += 1;
+            state.is_last_line = line.is_last;
+            state.chomped = line.chomped;
+            state.filename = line.filename;
+            if append {
+                state.pattern_space.push(b'\n');
+                state.pattern_space.extend_from_slice(&line.data);
+            } else {
+                state.pattern_space = line.data;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_to<W: Write>(
+        &self,
+        ctx: &mut RunCtx,
+        index: usize,
+        out: &mut Output<W>,
+        data: &[u8],
+        chomped: bool,
+    ) -> Result<()> {
+        if ctx.wfile_is_stdout[index] {
+            out.pattern(data, chomped)?;
+        } else {
+            let w = &mut ctx.wfiles[index];
+            w.pattern(data, chomped)?;
+            if self.unbuffered {
+                w.flush()?;
+            }
+        }
+        Ok(())
     }
 
     fn address_matches(
@@ -668,82 +955,292 @@ impl Engine {
         addr: &CompiledAddressRange,
         state: &mut State,
         cmd_index: usize,
-    ) -> bool {
+    ) -> Result<bool> {
         let raw = match &addr.kind {
             CompiledAddressKind::None => true,
-            CompiledAddressKind::Single(a) => addr_matches_line(a, state),
+            CompiledAddressKind::Single(a) => self.addr_matches_line(a, state)?,
             CompiledAddressKind::Range(start, end) => {
-                let active = state.range_active.get(cmd_index).copied().unwrap_or(false);
-
-                if active {
-                    // We're in the range; check if end matches
-                    if addr_matches_line(end, state) {
-                        // End of range — still in range for this line
-                        if let Some(v) = state.range_active.get_mut(cmd_index) {
-                            *v = false;
+                match state.range[cmd_index] {
+                    RangeState::Active { end_line } => {
+                        // In the range; see whether this line ends it.
+                        let (ends, matched) = match (end, end_line) {
+                            (_, Some(last)) => {
+                                (state.line_number >= last, state.line_number <= last)
+                            }
+                            // A line number we have already passed (via
+                            // `N`) ends the range without matching.
+                            (CompiledAddress::Line(n), _) => {
+                                (state.line_number >= *n, state.line_number <= *n)
+                            }
+                            (CompiledAddress::MultipleOf(n), _) => {
+                                (*n == 0 || state.line_number % n == 0, true)
+                            }
+                            (e, _) => (self.addr_matches_line(e, state)?, true),
+                        };
+                        if ends {
+                            state.range[cmd_index] = RangeState::Inactive;
+                        }
+                        matched
+                    }
+                    RangeState::Inactive => {
+                        // `0,/re/` is in range from before the first line,
+                        // so the regex can end it on line 1.
+                        let zero_start =
+                            matches!(start, CompiledAddress::Line(0)) && state.line_number == 1;
+                        if zero_start {
+                            if !self.addr_matches_line(end, state)? {
+                                state.range[cmd_index] = RangeState::Active { end_line: None };
+                            }
+                            true
+                        } else if self.addr_matches_line(start, state)? {
+                            // Per POSIX the end address is not checked on the
+                            // start line, except that a line-number end at or
+                            // before it closes the range at once.
+                            let line = state.line_number;
+                            let one_line = match end {
+                                CompiledAddress::Line(n) => *n <= line,
+                                CompiledAddress::Following(0) => true,
+                                // `addr1,~N` ends at the *next* multiple of N,
+                                // even if addr1 is one (GNU: `4,~4` is 4-8).
+                                CompiledAddress::MultipleOf(n) => *n == 0,
+                                _ => false,
+                            };
+                            if !one_line {
+                                let end_line = match end {
+                                    CompiledAddress::Following(n) => Some(line + n),
+                                    _ => None,
+                                };
+                                state.range[cmd_index] = RangeState::Active { end_line };
+                            }
+                            true
+                        } else {
+                            false
                         }
                     }
-                    true
-                } else if addr_matches_line(start, state) {
-                    // Start of range — activate it.
-                    if let Some(v) = state.range_active.get_mut(cmd_index) {
-                        *v = true;
-                    }
-                    // Per POSIX/GNU: regex end addresses are NOT
-                    // checked on the start line. But line-number end
-                    // addresses that are already at or past the
-                    // current line close the range immediately (GNU
-                    // extension: addr2 <= addr1 means one-line range).
-                    if is_line_addr_at_or_before(end, state) {
-                        if let Some(v) = state.range_active.get_mut(cmd_index) {
-                            *v = false;
-                        }
-                    }
-                    true
-                } else {
-                    false
                 }
             }
         };
 
-        if addr.negated { !raw } else { raw }
+        Ok(if addr.negated { !raw } else { raw })
     }
 
-    fn flush_appends<W: Write>(&self, state: &State, writer: &mut W) -> Result<()> {
-        for text in &state.append_queue {
-            self.write_line(writer, text)?;
+    fn addr_matches_line(&self, addr: &CompiledAddress, state: &mut State) -> Result<bool> {
+        Ok(match addr {
+            CompiledAddress::Line(n) => state.line_number == *n,
+            CompiledAddress::Last => state.is_last_line,
+            CompiledAddress::Regex(r) => {
+                let re = self.regex(*r, state)?;
+                re.is_match(&state.pattern_space)
+            }
+            CompiledAddress::Step { first, step } => {
+                if *step == 0 {
+                    state.line_number == *first
+                } else {
+                    state.line_number >= *first && (state.line_number - first) % step == 0
+                }
+            }
+            // Only valid as the end of a range, which is handled above.
+            CompiledAddress::Following(_) | CompiledAddress::MultipleOf(_) => false,
+        })
+    }
+
+    fn flush_appends<W: Write>(&self, state: &mut State, out: &mut Output<W>) -> Result<()> {
+        for item in state.append_queue.drain(..) {
+            match item {
+                Appended::Text(text) => out.raw(&text)?,
+                Appended::Line(line) => out.line(&line)?,
+                // A missing or unreadable file is silently ignored (POSIX).
+                Appended::File(path) => {
+                    if let Ok(content) = fs::read(&path) {
+                        out.raw(&content)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Address matching helper
-// ---------------------------------------------------------------------------
-
-/// Check if the address is a line number at or before the current line.
-/// Used for immediate range closure when the end address is a line number.
-fn is_line_addr_at_or_before(addr: &CompiledAddress, state: &State) -> bool {
-    match addr {
-        CompiledAddress::Line(n) => *n <= state.line_number,
-        _ => false,
+fn branch(target: Option<usize>) -> Flow {
+    match target {
+        Some(t) => Flow::Jump(t),
+        None => Flow::EndCycle,
     }
 }
 
-fn addr_matches_line(addr: &CompiledAddress, state: &State) -> bool {
-    match addr {
-        CompiledAddress::Line(n) => state.line_number == *n,
-        CompiledAddress::Last => state.is_last_line,
-        CompiledAddress::Regex(re) => re.is_match(&state.pattern_space),
-        CompiledAddress::Step { first, step } => {
-            if *step == 0 {
-                state.line_number == *first
-            } else if *first == 0 {
-                state.line_number % step == 0
+fn exit_status(quit: Option<i32>, bad_input: bool) -> i32 {
+    match quit {
+        Some(code) if code != 0 => code,
+        _ if bad_input => 2,
+        _ => 0,
+    }
+}
+
+/// Run `command` with `sh -c` and return its standard output.
+fn run_shell(command: &[u8]) -> Result<Vec<u8>> {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        cmd.arg(std::ffi::OsStr::from_bytes(command));
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.arg(String::from_utf8_lossy(command).into_owned());
+    }
+    Ok(cmd.stderr(std::process::Stdio::inherit()).output()?.stdout)
+}
+
+/// The backup file name for `-i SUFFIX`: the file name with `SUFFIX`
+/// appended, or, if `SUFFIX` contains `*`, `SUFFIX` with every `*` replaced
+/// by the file name.
+/// The backup name for `target`: `suffix` appended to its file name, or,
+/// if `suffix` contains `*`, `suffix` with each `*` replaced by the file
+/// name. Built from bytes, so names that aren't UTF-8 survive.
+fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
+    let base = raw::path_bytes(Path::new(target.file_name().unwrap_or_default()));
+    let suffix = raw::path_bytes(Path::new(suffix));
+    let mut name = Vec::new();
+    if suffix.contains(&b'*') {
+        for &b in &suffix {
+            if b == b'*' {
+                name.extend_from_slice(&base);
             } else {
-                state.line_number >= *first && (state.line_number - first) % step == 0
+                name.push(b);
             }
         }
+    } else {
+        name.extend_from_slice(&base);
+        name.extend_from_slice(&suffix);
+    }
+    raw::path_from_bytes(name)
+}
+
+/// Give the temporary file the original's permissions and, where
+/// possible, owner (adapted from sd's atomic write).
+fn copy_owner_and_mode(metadata: &fs::Metadata, file: &fs::File) {
+    file.set_permissions(metadata.permissions()).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, fchown};
+        let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input: one continuous stream over several files
+// ---------------------------------------------------------------------------
+
+enum Source<'r> {
+    Stdin,
+    Path(PathBuf),
+    /// A reader, its name for messages, and its name for `F` (as bytes).
+    Reader(Box<dyn BufRead + 'r>, String, Vec<u8>),
+}
+
+struct Line {
+    data: Vec<u8>,
+    /// The line ended with the delimiter (only the very last one may not).
+    chomped: bool,
+    is_last: bool,
+    filename: Vec<u8>,
+}
+
+/// A raw line: its bytes (without the delimiter), whether it had the
+/// delimiter, and the name of its file as bytes (for `F`).
+type RawLine = (Vec<u8>, bool, Vec<u8>);
+
+/// An open input: the reader, its name for messages, and its name as
+/// bytes for `F`.
+type OpenInput<'r> = (Box<dyn BufRead + 'r>, String, Vec<u8>);
+
+/// Reads lines from a list of sources as one stream, one line ahead, so
+/// the `$` address can tell the last line even when the files after it are
+/// empty or missing.
+struct Input<'r> {
+    sources: std::collections::VecDeque<Source<'r>>,
+    current: Option<OpenInput<'r>>,
+    lookahead: Option<RawLine>,
+    primed: bool,
+    delimiter: u8,
+    /// An input file could not be opened (exit status 2).
+    bad_input: bool,
+}
+
+impl<'r> Input<'r> {
+    fn new(sources: Vec<Source<'r>>, delimiter: u8) -> Self {
+        Self {
+            sources: sources.into(),
+            current: None,
+            lookahead: None,
+            primed: false,
+            delimiter,
+            bad_input: false,
+        }
+    }
+
+    /// The next raw line from whichever source still has one.
+    fn fetch(&mut self) -> Result<Option<RawLine>> {
+        loop {
+            if let Some((reader, name, name_bytes)) = &mut self.current {
+                let mut buf = Vec::new();
+                let n = reader
+                    .read_until(self.delimiter, &mut buf)
+                    .map_err(|e| Error::Fatal(format!("read error on {name}: {}", strerror(&e))))?;
+                if n > 0 {
+                    let chomped = buf.last() == Some(&self.delimiter);
+                    if chomped {
+                        buf.pop();
+                    }
+                    return Ok(Some((buf, chomped, name_bytes.clone())));
+                }
+                self.current = None;
+            }
+            match self.sources.pop_front() {
+                None => return Ok(None),
+                Some(Source::Stdin) => {
+                    self.current = Some((
+                        Box::new(io::BufReader::new(io::stdin())),
+                        "-".into(),
+                        b"-".to_vec(),
+                    ));
+                }
+                Some(Source::Reader(reader, name, bytes)) => {
+                    self.current = Some((reader, name, bytes));
+                }
+                Some(Source::Path(path)) => match fs::File::open(&path) {
+                    Ok(file) => {
+                        self.current = Some((
+                            Box::new(io::BufReader::new(file)),
+                            path.display().to_string(),
+                            raw::path_bytes(&path),
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!("sed: can't read {}: {}", path.display(), strerror(&e));
+                        self.bad_input = true;
+                    }
+                },
+            }
+        }
+    }
+
+    fn read_line(&mut self) -> Result<Option<Line>> {
+        if !self.primed {
+            self.primed = true;
+            self.lookahead = self.fetch()?;
+        }
+        let Some((data, chomped, filename)) = self.lookahead.take() else {
+            return Ok(None);
+        };
+        self.lookahead = self.fetch()?;
+        Ok(Some(Line {
+            data,
+            chomped,
+            is_last: self.lookahead.is_none(),
+            filename,
+        }))
     }
 }
 
@@ -752,10 +1249,37 @@ fn addr_matches_line(addr: &CompiledAddress, state: &State) -> bool {
 // ---------------------------------------------------------------------------
 
 /// One piece of a pre-compiled `s///` replacement: literal text (with
-/// escapes already decoded) or a capture-group reference (`&` is group 0).
+/// escapes already decoded), a capture-group reference (`&` is group 0),
+/// or a GNU case-conversion escape.
 enum ReplacePart {
-    Literal(String),
+    Literal(Vec<u8>),
     Group(usize),
+    Case(CaseOp),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CaseOp {
+    /// `\U`: upper-case until `\E` or `\L`
+    Upper,
+    /// `\L`: lower-case until `\E` or `\U`
+    Lower,
+    /// `\u`: upper-case the next character
+    UpperNext,
+    /// `\l`: lower-case the next character
+    LowerNext,
+    /// `\E`: stop case conversion
+    End,
+}
+
+/// Push the UTF-8 encoding of a numeric escape value. Values up to 0xFF
+/// are single bytes, as in GNU sed.
+fn push_value_bytes(out: &mut Vec<u8>, v: u32) {
+    if v <= 0xFF {
+        out.push(v as u8);
+    } else if let Some(ch) = char::from_u32(v) {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
 }
 
 /// Pre-compile a sed-style replacement string into parts, decoding
@@ -763,24 +1287,28 @@ enum ReplacePart {
 ///
 /// Handles:
 ///   &        → whole match ($0)
-///   \1..\9   → numbered capture group
+///   \0..\9   → numbered capture group (`\0` is the whole match)
 ///   \n \t \r → newline / tab / carriage return
 ///   \a \f \v → BEL / form feed / vertical tab
-///   \xHH     → character with hex value HH
-///   \oNNN    → character with octal value NNN
-///   \dNNN    → character with decimal value NNN
-///   \\       → literal backslash
-///   \&       → literal &
+///   \cX      → control-X
+///   \xHH     → byte with hex value HH
+///   \oNNN    → byte with octal value NNN
+///   \dNNN    → byte with decimal value NNN
+///   \L \U    → lower-/upper-case until \E (GNU)
+///   \l \u    → lower-/upper-case the next character (GNU)
+///   \E       → end \L / \U
+///   \X       → X, for any other character (so `\\` and `\&` are literal)
 fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
     let chars: Vec<char> = replacement.chars().collect();
     let mut parts = Vec::new();
-    let mut lit = String::new();
+    let mut lit: Vec<u8> = Vec::new();
     let mut i = 0;
-    let flush = |lit: &mut String, parts: &mut Vec<ReplacePart>| {
+    let flush = |lit: &mut Vec<u8>, parts: &mut Vec<ReplacePart>| {
         if !lit.is_empty() {
             parts.push(ReplacePart::Literal(std::mem::take(lit)));
         }
     };
+    let mut buf = [0u8; 4];
     while i < chars.len() {
         let c = chars[i];
         if c == '&' {
@@ -790,61 +1318,83 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
             continue;
         }
         if c != '\\' {
-            lit.push(c);
+            raw::push_char(&mut lit, c);
             i += 1;
             continue;
         }
         let Some(&next) = chars.get(i + 1) else {
-            lit.push('\\');
+            lit.push(b'\\');
             break;
         };
         i += 2;
+        let case = match next {
+            'U' => Some(CaseOp::Upper),
+            'L' => Some(CaseOp::Lower),
+            'u' => Some(CaseOp::UpperNext),
+            'l' => Some(CaseOp::LowerNext),
+            'E' => Some(CaseOp::End),
+            _ => None,
+        };
+        if let Some(op) = case {
+            flush(&mut lit, &mut parts);
+            parts.push(ReplacePart::Case(op));
+            continue;
+        }
         match next {
             '0'..='9' => {
                 flush(&mut lit, &mut parts);
                 parts.push(ReplacePart::Group((next as u8 - b'0') as usize));
             }
-            'n' => lit.push('\n'),
-            't' => lit.push('\t'),
-            'r' => lit.push('\r'),
-            'a' => lit.push('\x07'),
-            'f' => lit.push('\x0C'),
-            'v' => lit.push('\x0B'),
-            '\\' => lit.push('\\'),
-            '&' => lit.push('&'),
-            'x' | 'o' | 'd' => {
-                match parse_escape_value(next, &chars, &mut i).and_then(char::from_u32) {
-                    Some(ch) => lit.push(ch),
-                    None => lit.push(next),
+            'n' => lit.push(b'\n'),
+            't' => lit.push(b'\t'),
+            'r' => lit.push(b'\r'),
+            'a' => lit.push(0x07),
+            'f' => lit.push(0x0C),
+            'v' => lit.push(0x0B),
+            'c' => match chars.get(i).copied().and_then(control_char) {
+                Some(v) => {
+                    i += 1;
+                    push_value_bytes(&mut lit, v);
                 }
-            }
-            _ => {
-                // Not a recognized escape; pass through
-                lit.push('\\');
-                lit.push(next);
-            }
+                None => lit.push(b'c'),
+            },
+            'x' | 'o' | 'd' => match parse_escape_value(next, &chars, &mut i) {
+                Some(v) => push_value_bytes(&mut lit, v),
+                None => lit.extend_from_slice(next.encode_utf8(&mut buf).as_bytes()),
+            },
+            // Any other escaped character stands for itself.
+            other => raw::push_char(&mut lit, other),
         }
     }
     flush(&mut lit, &mut parts);
     parts
 }
 
-/// Apply a sed-style substitution. Returns the new string and whether any
-/// replacement was made.
+/// Apply a sed-style substitution. Returns the new pattern space, or
+/// `None` if nothing was replaced.
 fn apply_substitution(
     regex: &Regex,
-    text: &str,
+    text: &[u8],
     replacement: &[ReplacePart],
     global: bool,
     nth: Option<usize>,
-) -> (String, bool) {
-    let mut result = String::with_capacity(text.len());
+) -> Option<Vec<u8>> {
+    let mut result = Vec::with_capacity(text.len());
     let mut last_end = 0;
     let mut match_count: usize = 0;
     let mut made_substitution = false;
+    // End of the previous non-empty match: an empty match right there is
+    // not a new match (POSIX/GNU: `s/a*/x/g` on `baaac` gives `xbxcx`).
+    let mut prev_nonempty_end = None;
 
     for captures in regex.captures_iter(text) {
-        let whole = captures.get(0).unwrap();
+        let whole = captures.get(0).expect("group 0 always participates");
+        if whole.is_empty() && prev_nonempty_end == Some(whole.start()) {
+            continue;
+        }
+        if !whole.is_empty() {
+            prev_nonempty_end = Some(whole.end());
+        }
         match_count += 1;
 
         let should_replace = match nth {
@@ -855,326 +1405,403 @@ fn apply_substitution(
         };
 
         if should_replace {
-            result.push_str(&text[last_end..whole.start()]);
+            result.extend_from_slice(&text[last_end..whole.start()]);
             apply_sed_replacement(&captures, replacement, &mut result);
             last_end = whole.end();
             made_substitution = true;
             if !global {
                 break;
             }
-        } else if !global && nth.is_none() {
-            break;
         }
     }
 
-    result.push_str(&text[last_end..]);
-    (result, made_substitution)
+    if !made_substitution {
+        return None;
+    }
+    result.extend_from_slice(&text[last_end..]);
+    Some(result)
+}
+
+/// Case-conversion state while rendering a replacement.
+#[derive(Default)]
+struct CaseState {
+    /// `\U` or `\L` in effect
+    mode: Option<CaseOp>,
+    /// `\u` or `\l` pending for the next character
+    once: Option<CaseOp>,
+}
+
+impl CaseState {
+    fn push(&mut self, out: &mut Vec<u8>, bytes: &[u8]) {
+        if self.mode.is_none() && self.once.is_none() {
+            out.extend_from_slice(bytes);
+            return;
+        }
+        for chunk in bytes.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                let op = self.once.take().or(self.mode);
+                let mut buf = [0u8; 4];
+                match op {
+                    Some(CaseOp::Upper | CaseOp::UpperNext) => {
+                        for u in c.to_uppercase() {
+                            out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                    Some(CaseOp::Lower | CaseOp::LowerNext) => {
+                        for l in c.to_lowercase() {
+                            out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                    _ => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+                }
+            }
+            out.extend_from_slice(chunk.invalid());
+        }
+    }
 }
 
 /// Render a pre-compiled replacement against a match's captures.
-fn apply_sed_replacement(captures: &regex::Captures, parts: &[ReplacePart], output: &mut String) {
+fn apply_sed_replacement(captures: &Captures, parts: &[ReplacePart], output: &mut Vec<u8>) {
+    let mut case = CaseState::default();
     for part in parts {
         match part {
-            ReplacePart::Literal(s) => output.push_str(s),
+            ReplacePart::Literal(s) => case.push(output, s),
             ReplacePart::Group(n) => {
                 if let Some(m) = captures.get(*n) {
-                    output.push_str(m.as_str());
+                    case.push(output, m.as_bytes());
                 }
             }
+            ReplacePart::Case(op) => match op {
+                CaseOp::Upper | CaseOp::Lower => case.mode = Some(*op),
+                CaseOp::UpperNext | CaseOp::LowerNext => case.once = Some(*op),
+                CaseOp::End => {
+                    case.mode = None;
+                    case.once = None;
+                }
+            },
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// List escaping (for `l` command)
-// ---------------------------------------------------------------------------
-
-fn list_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            '\x1B' => out.push_str("\\e"),
-            c if c.is_control() => {
-                out.push_str(&format!("\\x{:02X}", c as u32));
+/// `y`: map each character through `map`. A byte that isn't valid UTF-8
+/// is mapped if the script named it as a raw byte, else passed through.
+fn transliterate(text: &[u8], map: &HashMap<char, char>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            raw::push_char(&mut out, map.get(&c).copied().unwrap_or(c));
+        }
+        for &b in chunk.invalid() {
+            match map.get(&raw::raw_char(b)) {
+                Some(&t) => raw::push_char(&mut out, t),
+                None => out.push(b),
             }
-            c => out.push(c),
         }
     }
     out
 }
 
 // ---------------------------------------------------------------------------
-// Line reader with lookahead (to detect last line for $ address)
+// List escaping (for `l` command)
 // ---------------------------------------------------------------------------
 
-struct LineReader<R: BufRead> {
-    reader: R,
-    buf: String,
-    pending: Option<String>,
-    exhausted: bool,
-    null_data: bool,
-}
-
-impl<R: BufRead> LineReader<R> {
-    fn new(mut reader: R, null_data: bool) -> Self {
-        let mut buf = String::new();
-        let pending = if null_data {
-            read_until_null(&mut reader, &mut buf)
-        } else {
-            match reader.read_line(&mut buf) {
-                Ok(0) => None,
-                Ok(_) => Some(chomp(&buf)),
-                Err(_) => None,
+/// Render the pattern space for `l`: `\\` for backslash, `\a \b \f \n \r \t
+/// \v` for those controls, a three-digit octal escape for every other
+/// non-printable byte (POSIX), printable characters as they are. Lines
+/// longer than `width - 1` columns are broken with a trailing `\`; a width
+/// of 0 or 1 means no wrapping.
+fn list_escape(s: &[u8], width: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    let mut emit = |out: &mut Vec<u8>, unit: &[u8], cols: usize| {
+        if width > 1 && col + cols > width - 1 {
+            out.extend_from_slice(b"\\\n");
+            col = 0;
+        }
+        out.extend_from_slice(unit);
+        col += cols;
+    };
+    for chunk in s.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let named: Option<&[u8]> = match c {
+                '\\' => Some(b"\\\\"),
+                '\x07' => Some(b"\\a"),
+                '\x08' => Some(b"\\b"),
+                '\x0C' => Some(b"\\f"),
+                '\n' => Some(b"\\n"),
+                '\r' => Some(b"\\r"),
+                '\t' => Some(b"\\t"),
+                '\x0B' => Some(b"\\v"),
+                _ => None,
+            };
+            if let Some(unit) = named {
+                emit(&mut out, unit, 2);
+            } else if c.is_control() {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    emit(&mut out, format!("\\{b:03o}").as_bytes(), 4);
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                emit(&mut out, c.encode_utf8(&mut buf).as_bytes(), 1);
             }
-        };
-
-        let exhausted = pending.is_none();
-        Self {
-            reader,
-            buf: String::new(),
-            pending,
-            exhausted,
-            null_data,
+        }
+        for b in chunk.invalid() {
+            emit(&mut out, format!("\\{b:03o}").as_bytes(), 4);
         }
     }
-
-    /// Returns (line_content, is_last_line)
-    fn read_line(&mut self) -> Result<Option<(String, bool)>> {
-        let current = match self.pending.take() {
-            Some(line) => line,
-            None => return Ok(None),
-        };
-
-        // Read-ahead to determine if `current` is the last line
-        self.buf.clear();
-        let next = if self.null_data {
-            read_until_null(&mut self.reader, &mut self.buf)
-        } else {
-            match self.reader.read_line(&mut self.buf) {
-                Ok(0) => None,
-                Ok(_) => Some(chomp(&self.buf)),
-                Err(e) => return Err(Error::Io(e)),
-            }
-        };
-
-        let is_last = next.is_none();
-        self.pending = next;
-        self.exhausted = is_last;
-
-        Ok(Some((current, is_last)))
-    }
-}
-
-/// Remove trailing newline (LF or CRLF) from a line.
-fn chomp(s: &str) -> String {
-    let mut s = s.to_string();
-    if s.ends_with('\n') {
-        s.pop();
-        if s.ends_with('\r') {
-            s.pop();
-        }
-    }
-    s
-}
-
-/// Read until NUL byte for -z/--null-data mode.
-fn read_until_null<R: BufRead>(reader: &mut R, buf: &mut String) -> Option<String> {
-    buf.clear();
-    let mut byte_buf = Vec::new();
-    match reader.read_until(b'\0', &mut byte_buf) {
-        Ok(0) => None,
-        Ok(_) => {
-            // Remove trailing NUL
-            if byte_buf.last() == Some(&b'\0') {
-                byte_buf.pop();
-            }
-            Some(String::from_utf8_lossy(&byte_buf).into_owned())
-        }
-        Err(_) => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Atomic file write (adapted from sd)
-// ---------------------------------------------------------------------------
-
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let path = fs::canonicalize(path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::InvalidPath(path.to_path_buf()))?;
-
-    let temp = tempfile::NamedTempFile::new_in(parent)?;
-    let file = temp.as_file();
-
-    // Copy permissions from original
-    if let Ok(metadata) = fs::metadata(&path) {
-        file.set_permissions(metadata.permissions()).ok();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, fchown};
-            let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
-        }
-    }
-
-    let mut writer = io::BufWriter::new(file);
-    writer.write_all(data)?;
-    writer.flush()?;
-    drop(writer);
-
-    temp.persist(&path)?;
-    Ok(())
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Compilation: parsed commands → compiled commands
 // ---------------------------------------------------------------------------
 
-fn compile_commands(
-    parsed: Vec<SedCommand>,
+/// Branch commands before their labels are resolved carry the label name
+/// alongside the command.
+type Unresolved = (CompiledSedCommand, Option<String>);
+
+struct Compiler {
     extended: bool,
-) -> Result<(Vec<CompiledSedCommand>, HashMap<String, usize>)> {
-    let mut compiled = Vec::new();
-    let mut labels = HashMap::new();
-    flatten_and_compile(parsed, &mut compiled, &mut labels, extended)?;
-    Ok((compiled, labels))
+    sandbox: bool,
+    commands: Vec<Unresolved>,
+    labels: HashMap<String, usize>,
+    regexes: Vec<Regex>,
+    wfiles: Vec<String>,
 }
 
-fn flatten_and_compile(
-    commands: Vec<SedCommand>,
-    compiled: &mut Vec<CompiledSedCommand>,
-    labels: &mut HashMap<String, usize>,
-    extended: bool,
-) -> Result<()> {
-    for cmd in commands {
-        match cmd.command {
-            Command::Block(block) => {
-                let addr = compile_address_range(cmd.address, extended)?;
-                compiled.push(CompiledSedCommand {
-                    address: addr,
-                    command: CompiledCommand::ScopeStart,
-                });
-                flatten_and_compile(block, compiled, labels, extended)?;
-                compiled.push(CompiledSedCommand {
-                    address: CompiledAddressRange::none(),
-                    command: CompiledCommand::ScopeEnd,
-                });
-            }
-            Command::Label(ref name) => {
-                labels.insert(name.clone(), compiled.len());
-                compiled.push(CompiledSedCommand {
-                    address: CompiledAddressRange::none(),
-                    command: CompiledCommand::Label(name.clone()),
-                });
-            }
-            other => {
-                let addr = compile_address_range(cmd.address, extended)?;
-                let cc = compile_single_command(other, extended)?;
-                compiled.push(CompiledSedCommand {
-                    address: addr,
-                    command: cc,
-                });
-            }
+fn resolve_labels(commands: &mut [Unresolved], labels: &HashMap<String, usize>) -> Result<()> {
+    for (cmd, label) in commands.iter_mut() {
+        let Some(name) = label.take() else { continue };
+        let target = *labels
+            .get(&name)
+            .ok_or_else(|| Error::Fatal(format!("can't find label for jump to `{name}'")))?;
+        match &mut cmd.command {
+            CompiledCommand::Branch(t)
+            | CompiledCommand::BranchIfSub(t)
+            | CompiledCommand::BranchIfNotSub(t) => *t = Some(target),
+            _ => unreachable!("only branches carry labels"),
         }
     }
     Ok(())
 }
 
-fn compile_address_range(range: AddressRange, extended: bool) -> Result<CompiledAddressRange> {
-    match range {
-        AddressRange::None => Ok(CompiledAddressRange::none()),
-        AddressRange::Single { addr, negated } => Ok(CompiledAddressRange {
-            kind: CompiledAddressKind::Single(compile_address(addr, extended)?),
-            negated,
-        }),
-        AddressRange::Range {
-            start,
-            end,
-            negated,
-        } => Ok(CompiledAddressRange {
-            kind: CompiledAddressKind::Range(
-                compile_address(start, extended)?,
-                compile_address(end, extended)?,
-            ),
-            negated,
-        }),
+impl Compiler {
+    fn push(&mut self, address: CompiledAddressRange, command: CompiledCommand) {
+        self.commands
+            .push((CompiledSedCommand { address, command }, None));
     }
-}
 
-fn compile_address(addr: Address, extended: bool) -> Result<CompiledAddress> {
-    match addr {
-        Address::Line(n) => Ok(CompiledAddress::Line(n)),
-        Address::Last => Ok(CompiledAddress::Last),
-        Address::Regex(pattern) => {
-            let translated = translate_pattern(&pattern, extended);
-            let re = regex::RegexBuilder::new(&translated)
-                .multi_line(true)
-                .build()?;
-            Ok(CompiledAddress::Regex(re))
-        }
-        Address::Step { first, step } => Ok(CompiledAddress::Step { first, step }),
+    /// Push a branch whose label is resolved once every label is known.
+    fn push_branch(
+        &mut self,
+        address: AddressRange,
+        command: CompiledCommand,
+        label: String,
+    ) -> Result<()> {
+        let address = self.compile_address_range(address)?;
+        self.commands
+            .push((CompiledSedCommand { address, command }, Some(label)));
+        Ok(())
     }
-}
 
-fn compile_single_command(cmd: Command, extended: bool) -> Result<CompiledCommand> {
-    match cmd {
-        Command::Substitute(sub) => {
-            let translated = translate_pattern(&sub.pattern, extended);
-            let re = regex::RegexBuilder::new(&translated)
-                .case_insensitive(sub.case_insensitive)
-                .multi_line(true)
-                .build()?;
-            Ok(CompiledCommand::Substitute(CompiledSubstitute {
-                pattern: re,
-                replacement: compile_replacement(&sub.replacement),
-                global: sub.global,
-                print: sub.print,
-                nth: sub.nth,
-                write_file: sub.write_file,
-            }))
+    fn flatten_and_compile(&mut self, commands: Vec<SedCommand>) -> Result<()> {
+        for cmd in commands {
+            match cmd.command {
+                Command::Block(block) => {
+                    let addr = self.compile_address_range(cmd.address)?;
+                    self.push(addr, CompiledCommand::ScopeStart);
+                    self.flatten_and_compile(block)?;
+                    self.push(CompiledAddressRange::none(), CompiledCommand::ScopeEnd);
+                }
+                Command::Label(name) => {
+                    // GNU keeps the first definition of a duplicated label.
+                    self.labels.entry(name).or_insert(self.commands.len());
+                    self.push(CompiledAddressRange::none(), CompiledCommand::Noop);
+                }
+                Command::Branch(Some(label)) => {
+                    self.push_branch(cmd.address, CompiledCommand::Branch(None), label)?;
+                }
+                Command::BranchIfSub(Some(label)) => {
+                    self.push_branch(cmd.address, CompiledCommand::BranchIfSub(None), label)?;
+                }
+                Command::BranchIfNotSub(Some(label)) => {
+                    self.push_branch(cmd.address, CompiledCommand::BranchIfNotSub(None), label)?;
+                }
+                other => {
+                    let addr = self.compile_address_range(cmd.address)?;
+                    let cc = self.compile_single_command(other)?;
+                    self.push(addr, cc);
+                }
+            }
         }
-        Command::Transliterate { from, to } => Ok(CompiledCommand::Transliterate { from, to }),
-        Command::Print => Ok(CompiledCommand::Print),
-        Command::PrintFirstLine => Ok(CompiledCommand::PrintFirstLine),
-        Command::PrintLineNumber => Ok(CompiledCommand::PrintLineNumber),
-        Command::List => Ok(CompiledCommand::List),
-        Command::Delete => Ok(CompiledCommand::Delete),
-        Command::DeleteFirstLine => Ok(CompiledCommand::DeleteFirstLine),
-        Command::Next => Ok(CompiledCommand::Next),
-        Command::NextAppend => Ok(CompiledCommand::NextAppend),
-        Command::HoldReplace => Ok(CompiledCommand::HoldReplace),
-        Command::HoldAppend => Ok(CompiledCommand::HoldAppend),
-        Command::GetReplace => Ok(CompiledCommand::GetReplace),
-        Command::GetAppend => Ok(CompiledCommand::GetAppend),
-        Command::Exchange => Ok(CompiledCommand::Exchange),
-        Command::Append(t) => Ok(CompiledCommand::Append(t)),
-        Command::Insert(t) => Ok(CompiledCommand::Insert(t)),
-        Command::Change(t) => Ok(CompiledCommand::Change(t)),
-        Command::Branch(l) => Ok(CompiledCommand::Branch(l)),
-        Command::BranchIfSub(l) => Ok(CompiledCommand::BranchIfSub(l)),
-        Command::BranchIfNotSub(l) => Ok(CompiledCommand::BranchIfNotSub(l)),
-        Command::ReadFile(f) => Ok(CompiledCommand::ReadFile(f)),
-        Command::ReadLine(f) => Ok(CompiledCommand::ReadLine(f)),
-        Command::WriteFile(f) => Ok(CompiledCommand::WriteFile(f)),
-        Command::WriteFirstLine(f) => Ok(CompiledCommand::WriteFirstLine(f)),
-        Command::PrintFileName => Ok(CompiledCommand::PrintFileName),
-        Command::Execute(c) => Ok(CompiledCommand::Execute(c)),
-        Command::Quit(c) => Ok(CompiledCommand::Quit(c)),
-        Command::QuitNoprint(c) => Ok(CompiledCommand::QuitNoprint(c)),
-        Command::ClearPattern => Ok(CompiledCommand::ClearPattern),
-        Command::Noop => Ok(CompiledCommand::Noop),
-        Command::Label(l) => Ok(CompiledCommand::Label(l)),
-        Command::Block(_) => {
-            unreachable!("blocks should be flattened before this point")
+        Ok(())
+    }
+
+    fn compile_regex(
+        &mut self,
+        pattern: &str,
+        case_insensitive: bool,
+        multiline: bool,
+    ) -> Result<RegexRef> {
+        if pattern.is_empty() {
+            if case_insensitive || multiline {
+                return Err(Error::Parse(
+                    "cannot specify modifiers on empty regexp".into(),
+                ));
+            }
+            return Ok(None);
         }
+        let translated = translate_pattern(pattern, self.extended);
+        let re = RegexBuilder::new(&translated)
+            .case_insensitive(case_insensitive)
+            .multi_line(multiline)
+            // In sed the pattern space is one string: `.` matches the
+            // newlines that `N` and `G` put into it.
+            .dot_matches_new_line(true)
+            .build()?;
+        self.regexes.push(re);
+        Ok(Some(self.regexes.len() - 1))
+    }
+
+    fn compile_address_range(&mut self, range: AddressRange) -> Result<CompiledAddressRange> {
+        Ok(match range {
+            AddressRange::None => CompiledAddressRange::none(),
+            AddressRange::Single { addr, negated } => CompiledAddressRange {
+                kind: CompiledAddressKind::Single(self.compile_address(addr)?),
+                negated,
+            },
+            AddressRange::Range {
+                start,
+                end,
+                negated,
+            } => CompiledAddressRange {
+                kind: CompiledAddressKind::Range(
+                    self.compile_address(start)?,
+                    self.compile_address(end)?,
+                ),
+                negated,
+            },
+        })
+    }
+
+    fn compile_address(&mut self, addr: Address) -> Result<CompiledAddress> {
+        Ok(match addr {
+            Address::Line(n) => CompiledAddress::Line(n),
+            Address::Last => CompiledAddress::Last,
+            Address::Regex {
+                pattern,
+                case_insensitive,
+                multiline,
+            } => {
+                CompiledAddress::Regex(self.compile_regex(&pattern, case_insensitive, multiline)?)
+            }
+            Address::Step { first, step } => CompiledAddress::Step { first, step },
+            Address::Following(n) => CompiledAddress::Following(n),
+            Address::MultipleOf(n) => CompiledAddress::MultipleOf(n),
+        })
+    }
+
+    fn check_sandbox(&self) -> Result<()> {
+        if self.sandbox {
+            Err(Error::Parse(
+                "e/r/w commands disabled in sandbox mode".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wfile(&mut self, name: String) -> Result<usize> {
+        self.check_sandbox()?;
+        if let Some(i) = self.wfiles.iter().position(|w| *w == name) {
+            return Ok(i);
+        }
+        self.wfiles.push(name);
+        Ok(self.wfiles.len() - 1)
+    }
+
+    fn compile_single_command(&mut self, cmd: Command) -> Result<CompiledCommand> {
+        Ok(match cmd {
+            Command::Substitute(sub) => {
+                if sub.execute {
+                    self.check_sandbox()?;
+                }
+                let pattern =
+                    self.compile_regex(&sub.pattern, sub.case_insensitive, sub.multiline)?;
+                let replacement = compile_replacement(&sub.replacement);
+                if let Some(index) = pattern {
+                    let groups = self.regexes[index].captures_len();
+                    for part in &replacement {
+                        if let ReplacePart::Group(n) = part {
+                            if *n >= groups {
+                                return Err(Error::Parse(format!(
+                                    "invalid reference \\{n} on `s' command's RHS"
+                                )));
+                            }
+                        }
+                    }
+                }
+                let write_file = sub.write_file.map(|w| self.wfile(w)).transpose()?;
+                CompiledCommand::Substitute(CompiledSubstitute {
+                    pattern,
+                    replacement,
+                    global: sub.global,
+                    print: sub.print,
+                    nth: sub.nth,
+                    execute: sub.execute,
+                    write_file,
+                })
+            }
+            Command::Transliterate { from, to } => {
+                let mut map = HashMap::new();
+                for (f, t) in from.into_iter().zip(to) {
+                    map.entry(f).or_insert(t);
+                }
+                CompiledCommand::Transliterate(map)
+            }
+            Command::Print => CompiledCommand::Print,
+            Command::PrintFirstLine => CompiledCommand::PrintFirstLine,
+            Command::PrintLineNumber => CompiledCommand::PrintLineNumber,
+            Command::List(n) => CompiledCommand::List(n),
+            Command::Delete => CompiledCommand::Delete,
+            Command::DeleteFirstLine => CompiledCommand::DeleteFirstLine,
+            Command::Next => CompiledCommand::Next,
+            Command::NextAppend => CompiledCommand::NextAppend,
+            Command::HoldReplace => CompiledCommand::HoldReplace,
+            Command::HoldAppend => CompiledCommand::HoldAppend,
+            Command::GetReplace => CompiledCommand::GetReplace,
+            Command::GetAppend => CompiledCommand::GetAppend,
+            Command::Exchange => CompiledCommand::Exchange,
+            Command::Append(t) => CompiledCommand::Append(raw::encode(&t)),
+            Command::Insert(t) => CompiledCommand::Insert(raw::encode(&t)),
+            Command::Change(t) => CompiledCommand::Change(raw::encode(&t)),
+            Command::Branch(_) => CompiledCommand::Branch(None),
+            Command::BranchIfSub(_) => CompiledCommand::BranchIfSub(None),
+            Command::BranchIfNotSub(_) => CompiledCommand::BranchIfNotSub(None),
+            Command::ReadFile(f) => {
+                self.check_sandbox()?;
+                CompiledCommand::ReadFile(PathBuf::from(raw::to_os_string(&f)))
+            }
+            Command::ReadLine(f) => {
+                self.check_sandbox()?;
+                CompiledCommand::ReadLine(PathBuf::from(raw::to_os_string(&f)))
+            }
+            Command::WriteFile(f) => CompiledCommand::WriteFile(self.wfile(f)?),
+            Command::WriteFirstLine(f) => CompiledCommand::WriteFirstLine(self.wfile(f)?),
+            Command::PrintFileName => CompiledCommand::PrintFileName,
+            Command::Execute(c) => {
+                self.check_sandbox()?;
+                CompiledCommand::Execute(c)
+            }
+            Command::Quit(c) => CompiledCommand::Quit(c.unwrap_or(0)),
+            Command::QuitNoprint(c) => CompiledCommand::QuitNoprint(c.unwrap_or(0)),
+            Command::ClearPattern => CompiledCommand::ClearPattern,
+            Command::Noop => CompiledCommand::Noop,
+            Command::Label(_) | Command::Block(_) => {
+                unreachable!("labels and blocks are handled by flatten_and_compile")
+            }
+        })
     }
 }
 
@@ -1195,13 +1822,7 @@ mod tests {
         let parsed = command::parse(script).unwrap();
         let options = Options {
             quiet,
-            expressions: vec![],
-            script_files: vec![],
-            in_place: None,
-            extended_regexp: false,
-            separate: false,
-            null_data: false,
-            args: vec![],
+            ..Options::default()
         };
         let engine = Engine::new(parsed, &options).unwrap();
         let reader = io::Cursor::new(input.as_bytes());
@@ -1754,8 +2375,8 @@ mod tests {
 
     #[test]
     fn line_with_no_trailing_newline() {
-        // Input without trailing newline
-        assert_eq!(run_sed("s/a/X/", "abc"), "Xbc\n");
+        // GNU: a last line without a newline is written back without one.
+        assert_eq!(run_sed("s/a/X/", "abc"), "Xbc");
     }
 
     #[test]
@@ -2002,5 +2623,722 @@ mod tests {
     #[test]
     fn pattern_decimal_escape() {
         assert_eq!(run_sed(r"s/\d065/Z/", "A\n"), "Z\n");
+    }
+    // =======================================================================
+    // POSIX / GNU conformance (checked against GNU sed 4.9)
+    // =======================================================================
+
+    fn engine_with(script: &str, options: Options) -> Result<Engine> {
+        Engine::new(command::parse(script)?, &options)
+    }
+
+    fn run_bytes(script: &str, input: &[u8]) -> Vec<u8> {
+        let engine = engine_with(script, Options::default()).unwrap();
+        let mut output = Vec::new();
+        engine.process_stream(input, &mut output).unwrap();
+        output
+    }
+
+    fn run_with(script: &str, input: &str, options: Options) -> String {
+        let engine = engine_with(script, options).unwrap();
+        let mut output = Vec::new();
+        engine
+            .process_stream(input.as_bytes(), &mut output)
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    fn script_err(script: &str) -> Error {
+        match engine_with(script, Options::default()) {
+            Err(e) => e,
+            Ok(_) => panic!("script {script:?} should be rejected"),
+        }
+    }
+
+    /// Run over files as the CLI does, returning (output, exit status).
+    fn run_files(script: &str, files: &[&Path], options: Options) -> (String, i32) {
+        let engine = engine_with(script, options).unwrap();
+        let files: Vec<PathBuf> = files.iter().map(|p| p.to_path_buf()).collect();
+        let mut out = Vec::new();
+        let code = engine.run_to(&files, &mut out).unwrap();
+        (String::from_utf8(out).unwrap(), code)
+    }
+
+    fn temp_file(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    // -- regex semantics --
+
+    #[test]
+    fn anchors_match_only_at_pattern_space_ends() {
+        assert_eq!(run_sed("N;s/^/X/g", "a\nb\n"), "Xa\nb\n");
+        assert_eq!(run_sed("N;s/$/X/g", "a\nb\n"), "a\nbX\n");
+        assert_eq!(run_sed("s/^a/X/g", "aaa\n"), "Xaa\n");
+    }
+
+    #[test]
+    fn m_flag_anchors_at_embedded_newlines() {
+        assert_eq!(run_sed("N;s/^b/X/M", "a\nb\n"), "a\nX\n");
+        assert_eq!(run_sed("N;s/a$/X/M", "a\nb\n"), "X\nb\n");
+        assert_eq!(run_sed_opts("N;/^b/Mp", "a\nb\n", true), "a\nb\n");
+    }
+
+    #[test]
+    fn dot_matches_embedded_newline() {
+        assert_eq!(run_sed("N;s/a.b/X/", "a\nb\n"), "X\n");
+    }
+
+    #[test]
+    fn empty_regex_reuses_the_last_one() {
+        assert_eq!(run_sed("/o/s//X/g", "foo\n"), "fXX\n");
+        assert_eq!(run_sed("s/o/X/;s//Y/", "foo\n"), "fXY\n");
+        assert_eq!(run_sed_opts("/foo/Is//x/p", "FOO\n", true), "x\n");
+        let engine = engine_with("s//x/", Options::default()).unwrap();
+        let err = engine
+            .process_stream(&b"a\n"[..], &mut Vec::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("no previous regular expression"));
+    }
+
+    #[test]
+    fn escaped_delimiter_is_the_bare_character() {
+        // `\|` with `|` as delimiter is a plain `|`: literal in BRE.
+        assert_eq!(run_sed(r"s|a\|b|X|", "a|b\n"), "X\n");
+        // `\.` with `.` as delimiter is a plain `.`: any character.
+        assert_eq!(run_sed(r"s.a\.b.X.", "axb\n"), "X\n");
+        assert_eq!(run_sed(r"s*a\*b*X*", "aab\n"), "X\n");
+    }
+
+    #[test]
+    fn bracket_expressions_follow_posix() {
+        assert_eq!(run_sed("s/[[]/X/", "a[b\n"), "aXb\n");
+        // Backslash is literal in a class...
+        assert_eq!(run_sed(r"s/[\d]/X/g", "d5\n"), "X5\n");
+        assert_eq!(run_sed(r"s/[\b]/X/g", "ab\\\n"), "aXX\n");
+        assert_eq!(run_sed(r"s/[a\-z]/X/g", "a-b\n"), "X-X\n");
+        // ...except for GNU's character escapes.
+        assert_eq!(run_sed(r"N;s/[\n]/X/", "a\nb\n"), "aXb\n");
+        assert_eq!(run_sed(r"s/[\t]/X/", "a\tb\n"), "aXb\n");
+        assert_eq!(run_sed(r"s/[\x41]/X/", "A\n"), "X\n");
+        // Collating symbols and equivalence classes of one character.
+        assert_eq!(run_sed("s/[[.a.]]/X/", "ab\n"), "Xb\n");
+        assert_eq!(run_sed("s/[[=a=]]/X/", "ab\n"), "Xb\n");
+        // Characters the regex crate treats as class operators.
+        assert_eq!(run_sed("s/[a&&b]/X/g", "a&b\n"), "XXX\n");
+        assert_eq!(run_sed("s/[~]/X/", "~\n"), "X\n");
+    }
+
+    #[test]
+    fn gnu_regex_escapes() {
+        assert_eq!(run_sed(r"s/\`f/X/", "foo\n"), "Xoo\n");
+        assert_eq!(run_sed(r"s/o\'/X/", "foo\n"), "foX\n");
+        assert_eq!(run_sed(r"s/\<b/X/", "foo bar\n"), "foo Xar\n");
+        assert_eq!(run_sed(r"s/o\>/X/", "foo bar\n"), "foX bar\n");
+        assert_eq!(run_sed(r"s/\cA/X/", "a\x01b\n"), "aXb\n");
+        // An escaped ordinary character is that character.
+        assert_eq!(run_sed(r"s/\q/X/", "q\n"), "X\n");
+    }
+
+    #[test]
+    fn bre_operators_with_nothing_to_repeat_are_literal() {
+        assert_eq!(run_sed(r"s/\+a/X/", "+a\n"), "X\n");
+        assert_eq!(run_sed(r"s/^*a/X/", "*a\n"), "X\n");
+    }
+
+    #[test]
+    fn empty_match_right_after_a_match_is_skipped() {
+        assert_eq!(run_sed("s/a*/x/g", "baaac\n"), "xbxcx\n");
+        assert_eq!(run_sed("s/x*/-/g", "abc\n"), "-a-b-c-\n");
+    }
+
+    #[test]
+    fn regex_address_flags() {
+        assert_eq!(run_sed_opts("/foo/Ip", "FOO\nbar\n", true), "FOO\n");
+    }
+
+    // -- replacement --
+
+    #[test]
+    fn replacement_escapes() {
+        assert_eq!(run_sed("s/a/x\\\ny/", "ab\n"), "x\nyb\n");
+        assert_eq!(run_sed(r"s/a/\q/", "ab\n"), "qb\n");
+        assert_eq!(run_sed(r"s/a/\cA/", "a\n"), "\x01\n");
+        assert_eq!(run_sed(r"s/a/\0\0/", "a\n"), "aa\n");
+    }
+
+    #[test]
+    fn replacement_case_conversion() {
+        assert_eq!(
+            run_sed(r"s/\(hello\) \(world\)/\U\1\E \u\2/", "hello world\n"),
+            "HELLO World\n"
+        );
+        assert_eq!(run_sed(r"s/.*/\L&/", "MiXeD\n"), "mixed\n");
+        assert_eq!(run_sed(r"s/.*/\u\L&/", "hELLO\n"), "Hello\n");
+        assert_eq!(run_sed(r"s/\w\+/\l&/", "ABC\n"), "aBC\n");
+    }
+
+    #[test]
+    fn invalid_group_reference_is_rejected() {
+        let err = script_err(r"s/a/\1/");
+        assert!(err.to_string().contains("invalid reference \\1"), "{err}");
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(run_sed(r"s/\(a\)/\1\1/", "a\n"), "aa\n");
+    }
+
+    #[test]
+    fn s_flag_e_runs_the_result() {
+        assert_eq!(run_sed("s/hi/there/e", "echo hi\n"), "there\n");
+    }
+
+    // -- commands --
+
+    #[test]
+    fn transliterate_escapes() {
+        assert_eq!(run_sed(r"y/\//|/", "a/b\n"), "a|b\n");
+        assert_eq!(run_sed(r"y/abc/\n\t\\/", "abc\n"), "\n\t\\\n");
+        assert_eq!(run_sed(r"y/a\q/xy/", "abq\n"), "xby\n");
+    }
+
+    #[test]
+    fn change_on_a_range_prints_once_at_its_end() {
+        assert_eq!(run_sed("2,4c\\\nX", "1\n2\n3\n4\n5\n"), "1\nX\n5\n");
+        assert_eq!(run_sed("/2/,/4/c X", "1\n2\n3\n4\n5\n"), "1\nX\n5\n");
+        // A range still open at the end of input never prints the text.
+        assert_eq!(run_sed("2,10c\\\nX", "1\n2\n3\n"), "1\n");
+        // Negated: every selected line is changed.
+        assert_eq!(run_sed("2!c\\\nX", "1\n2\n3\n"), "X\n2\nX\n");
+        // Inside a block, `c` has no range of its own.
+        assert_eq!(run_sed("2,3{c X\n}", "1\n2\n3\n4\n"), "1\nX\nX\n4\n");
+    }
+
+    #[test]
+    fn zero_address_range() {
+        assert_eq!(run_sed("0,/1/d", "1\n2\n3\n"), "2\n3\n");
+        assert_eq!(run_sed_opts("0,/1/p", "1\n2\n1\n", true), "1\n");
+        assert_eq!(run_sed_opts("1,/1/p", "1\n2\n1\n", true), "1\n2\n1\n");
+    }
+
+    #[test]
+    fn plus_and_multiple_range_ends() {
+        assert_eq!(run_sed("1,+1d", "1\n2\n3\n4\n"), "3\n4\n");
+        assert_eq!(
+            run_sed_opts("/2/,+2p", "1\n2\n3\n4\n5\n6\n", true),
+            "2\n3\n4\n"
+        );
+        assert_eq!(run_sed("2,~4d", "1\n2\n3\n4\n5\n"), "1\n5\n");
+        let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        assert_eq!(run_sed_opts("4,~4p", ten, true), "4\n5\n6\n7\n8\n");
+        assert_eq!(run_sed_opts("4,~1p", ten, true), "4\n5\n");
+        assert_eq!(run_sed_opts("4,~0p", ten, true), "4\n");
+        assert_eq!(run_sed_opts("4,+0p", ten, true), "4\n");
+    }
+
+    #[test]
+    fn step_address_zero_first() {
+        assert_eq!(run_sed_opts("0~2p", "1\n2\n3\n4\n5\n", true), "2\n4\n");
+        assert_eq!(run_sed_opts("2~0p", "1\n2\n3\n", true), "2\n");
+    }
+
+    #[test]
+    fn big_d_keeps_the_append_queue() {
+        assert_eq!(
+            run_sed("$!N;a foo\nP;D", "1\n2\n3\n"),
+            "1\nfoo\n2\n3\nfoo\nfoo\n"
+        );
+    }
+
+    #[test]
+    fn big_n_flushes_appends_and_prints_at_eof() {
+        assert_eq!(run_sed("a foo\nN", "1\n2\n3\n"), "foo\n1\n2\n3\nfoo\n");
+        let posix = Options {
+            posix: true,
+            ..Options::default()
+        };
+        assert_eq!(run_with("N", "1\n2\n3\n", posix), "1\n2\n");
+    }
+
+    #[test]
+    fn big_t_resets_the_flag_when_it_does_not_branch() {
+        assert_eq!(run_sed("s/1/X/;T;s/X/Y/;T;s/Y/Z/", "1\n2\n"), "Z\n2\n");
+        assert_eq!(
+            run_sed("s/1/X/;T e;s/q/r/;t e;s/$/-no/;:e", "1\n"),
+            "X-no\n"
+        );
+    }
+
+    #[test]
+    fn text_escapes() {
+        assert_eq!(
+            run_sed(r"a hello\tworld\\x\qz", "x\n"),
+            "x\nhello\tworld\\xqz\n"
+        );
+        assert_eq!(run_sed("i\\\nmulti\\\nline", "x\n"), "multi\nline\nx\n");
+    }
+
+    #[test]
+    fn append_adds_a_missing_final_newline() {
+        assert_eq!(run_sed("$a\\", "a"), "a\n");
+        assert_eq!(run_sed("a foo", "a"), "a\nfoo\n");
+        assert_eq!(run_sed("i foo", "a"), "foo\na");
+        assert_eq!(run_sed("=", "a"), "1\na");
+    }
+
+    // -- input and output bytes --
+
+    #[test]
+    fn missing_final_newline_is_preserved() {
+        assert_eq!(run_sed("p", "a"), "a\na");
+        assert_eq!(run_sed("$!d", "a\nb"), "b");
+        assert_eq!(run_sed("N;P;D", "a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn missing_newline_travels_with_the_hold_space() {
+        // GNU sed 4.9: the mark moves through h/H/g/G/x like the text.
+        for (script, want) in [
+            ("G", "a\n\nb\n\n"),
+            ("g", "\n\n"),
+            ("x", "\na\n"),
+            ("x;x", "a\nb"),
+            ("h;x", "a\nb"),
+            ("H;x", "\na\na\nb"),
+            ("1h;$g", "a\na\n"),
+            ("x;G", "\na\na\nb"),
+            ("z;G", "\n\n\n\n"),
+        ] {
+            assert_eq!(run_sed(script, "a\nb"), want, "script: {script:?}");
+        }
+    }
+
+    #[test]
+    fn bare_negation_selects_no_line() {
+        assert_eq!(run_sed_opts("! p", "x\n", true), "");
+        assert_eq!(run_sed("! z", "x\n"), "x\n");
+    }
+
+    #[test]
+    fn interval_with_nothing_to_repeat_is_rejected() {
+        assert!(matches!(script_err(r"s/\{1,2\}/X/"), Error::Regex(_)));
+        assert!(matches!(script_err(r"s/^\{1,2\}/X/"), Error::Regex(_)));
+        assert_eq!(run_sed(r"s/a\{1,2\}/X/", "aab\n"), "Xb\n");
+    }
+
+    #[test]
+    fn empty_regex_takes_no_modifiers() {
+        assert!(
+            script_err("s//x/I")
+                .to_string()
+                .contains("modifiers on empty regexp")
+        );
+        assert!(
+            script_err("//Mp")
+                .to_string()
+                .contains("modifiers on empty regexp")
+        );
+    }
+
+    #[test]
+    fn text_hex_escape_is_a_byte() {
+        assert_eq!(run_bytes(r"a x\xffy", b"1\n"), b"1\nx\xffy\n");
+        assert_eq!(run_bytes(r"y/\xff/z/", b"a\xff\n"), b"az\n");
+    }
+
+    #[test]
+    fn carriage_returns_are_data() {
+        assert_eq!(run_sed("p", "a\r\n"), "a\r\na\r\n");
+        assert_eq!(run_sed_opts("l", "a\r\n", true), "a\\r$\n");
+    }
+
+    #[test]
+    fn invalid_utf8_passes_through() {
+        assert_eq!(run_bytes("s/a/b/", b"\xff\xfe\na\n"), b"\xff\xfe\nb\n");
+        assert_eq!(run_bytes("s/x/y/g", b"x\xffx\n"), b"y\xffy\n");
+        // `\xHH` above 0x7F is a byte, in patterns and replacements.
+        assert_eq!(run_bytes(r"s/\xff/\xfe/", b"a\xffb\n"), b"a\xfeb\n");
+        assert_eq!(run_bytes(r"s/[\xff]/X/", b"a\xffb\n"), b"aXb\n");
+    }
+
+    #[test]
+    fn raw_script_bytes_are_kept() {
+        // A Latin-1 script: the 0xE9 byte matches and produces itself.
+        let script = crate::raw::decode(b"s/\xe9/\xe8/");
+        assert_eq!(run_bytes(&script, b"caf\xe9\n"), b"caf\xe8\n");
+        let script = crate::raw::decode(b"y/\xe9/e/");
+        assert_eq!(run_bytes(&script, b"caf\xe9\n"), b"cafe\n");
+        let script = crate::raw::decode(b"a \xff");
+        assert_eq!(run_bytes(&script, b"x\n"), b"x\n\xff\n");
+    }
+
+    #[test]
+    fn null_data_terminators() {
+        let z = || Options {
+            null_data: true,
+            ..Options::default()
+        };
+        assert_eq!(run_with("s/^/X/", "a\0b\0", z()), "Xa\0Xb\0");
+        assert_eq!(run_with("=", "a\0b", z()), "1\0a\x002\0b");
+        // GNU: `i` text ends with the delimiter, `a` text with a newline.
+        assert_eq!(run_with("a foo\ni bar\nl", "a\0", z()), "bar\0a$\0a\0foo\n");
+    }
+
+    // -- l --
+
+    #[test]
+    fn list_uses_octal_and_wraps() {
+        assert_eq!(run_sed_opts("l", "\x01\t\x7f\n", true), "\\001\\t\\177$\n");
+        assert_eq!(
+            run_sed_opts("l", "\x1b\x0b\x08\x0c\x07\\\n", true),
+            "\\033\\v\\b\\f\\a\\\\$\n"
+        );
+        let long = "a".repeat(94);
+        assert_eq!(
+            run_sed_opts("l", &format!("{long}\n"), true),
+            format!("{}\\\n{}$\n", "a".repeat(69), "a".repeat(25))
+        );
+        assert_eq!(
+            run_sed_opts("l 5", "abcdefghij\n", true),
+            "abcd\\\nefgh\\\nij$\n"
+        );
+        assert_eq!(
+            run_sed_opts("l 0", &format!("{long}\n"), true),
+            format!("{long}$\n")
+        );
+        let narrow = Options {
+            quiet: true,
+            line_length: Some(4),
+            ..Options::default()
+        };
+        assert_eq!(
+            run_with("l", "abcdefghij\n", narrow),
+            "abc\\\ndef\\\nghi\\\nj$\n"
+        );
+        // An escape is never split across lines.
+        assert_eq!(
+            run_sed_opts("l", &format!("{}\x01\n", "a".repeat(69)), true),
+            format!("{}\\\n\\001$\n", "a".repeat(69))
+        );
+        // Printable UTF-8 is shown as is; invalid bytes in octal.
+        assert_eq!(run_sed_opts("l", "é\n", true), "é$\n");
+        assert_eq!(run_bytes("l;d", b"\xff\n"), b"\\377$\n");
+    }
+
+    // -- w and r --
+
+    #[test]
+    fn w_files_are_truncated_and_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_file(dir.path(), "out", "old contents\n");
+        let p = path.display();
+        run_sed_opts(&format!("s/1/X/w {p}\nw {p}"), "1\n2\n", true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X\nX\n2\n");
+    }
+
+    #[test]
+    fn w_filename_runs_to_end_of_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("out;p");
+        assert_eq!(run_sed(&format!("w {}", p.display()), "x\n"), "x\n");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn w_dev_stdout_interleaves_with_output() {
+        assert_eq!(run_sed("w /dev/stdout\ns/^/X/", "1\n2\n"), "1\nX1\n2\nX2\n");
+        assert_eq!(run_sed_opts("s/x/y/w /dev/stdout", "x\n", true), "y\n");
+    }
+
+    #[test]
+    fn w_without_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("o");
+        run_sed_opts(&format!("w {}", p.display()), "a", true);
+        assert_eq!(std::fs::read(&p).unwrap(), b"a");
+    }
+
+    #[test]
+    fn r_copies_the_file_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = temp_file(dir.path(), "nonl", "x");
+        assert_eq!(run_sed(&format!("r {}", p.display()), "1\n2\n"), "1\nx2\nx");
+        let p = temp_file(dir.path(), "ws", "  spaced  \n\n");
+        assert_eq!(
+            run_sed(&format!("r {}", p.display()), "1\n"),
+            "1\n  spaced  \n\n"
+        );
+    }
+
+    // -- labels --
+
+    #[test]
+    fn undefined_label_is_fatal() {
+        let err = script_err("b nolabel");
+        assert!(
+            err.to_string()
+                .contains("can't find label for jump to `nolabel'")
+        );
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn branch_label_ends_at_semicolon_or_brace() {
+        assert_eq!(run_sed_opts("b a ; :a ;p", "a\n", true), "a\n");
+        assert_eq!(run_sed_opts("{b a};:a;p", "a\n", true), "a\n");
+    }
+
+    // -- sandbox --
+
+    #[test]
+    fn sandbox_rejects_e_r_w() {
+        for script in ["e ls", "s/a/b/e", "w f", "s/a/b/w f", "r f", "R f", "W f"] {
+            let options = Options {
+                sandbox: true,
+                ..Options::default()
+            };
+            let err = engine_with(script, options).err().expect(script);
+            assert!(err.to_string().contains("sandbox"), "{script}: {err}");
+        }
+    }
+
+    // -- multiple files --
+
+    #[test]
+    fn files_are_one_continuous_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_file(dir.path(), "a", "a1\na2\n");
+        let b = temp_file(dir.path(), "b", "b1\nb2\n");
+        let quiet = || Options {
+            quiet: true,
+            ..Options::default()
+        };
+        assert_eq!(run_files("$p", &[&a, &b], quiet()), ("b2\n".into(), 0));
+        assert_eq!(
+            run_files("=", &[&a, &b], quiet()),
+            ("1\n2\n3\n4\n".into(), 0)
+        );
+        assert_eq!(
+            run_files("2q", &[&a, &b], Options::default()),
+            ("a1\na2\n".into(), 0)
+        );
+        // `$` still finds the last line when trailing files are empty.
+        let empty = temp_file(dir.path(), "e", "");
+        assert_eq!(run_files("$p", &[&a, &empty], quiet()), ("a2\n".into(), 0));
+    }
+
+    #[test]
+    fn separate_files_reset_their_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_file(dir.path(), "a", "1\n2\n");
+        let b = temp_file(dir.path(), "b", "3\n4\n");
+        let sep = |quiet| Options {
+            separate: true,
+            quiet,
+            ..Options::default()
+        };
+        assert_eq!(run_files("$=", &[&a, &b], sep(true)), ("2\n2\n".into(), 0));
+        assert_eq!(run_files("1d", &[&a, &b], sep(false)), ("2\n4\n".into(), 0));
+        assert_eq!(
+            run_files("x", &[&a, &b], sep(false)),
+            ("\n1\n\n3\n".into(), 0)
+        );
+        assert_eq!(run_files("/2/,3p", &[&a, &b], sep(true)), ("2\n".into(), 0));
+        // `q` stops every file.
+        assert_eq!(run_files("1q", &[&a, &b], sep(false)), ("1\n".into(), 0));
+    }
+
+    #[test]
+    fn unreadable_files_are_reported_and_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_file(dir.path(), "a", "a1\n");
+        let missing = dir.path().join("missing");
+        let quiet = Options {
+            quiet: true,
+            ..Options::default()
+        };
+        assert_eq!(run_files("$p", &[&a, &missing], quiet), ("a1\n".into(), 2));
+        // A q exit code wins over the unreadable-file status.
+        assert_eq!(
+            run_files("q5", &[&missing, &a], Options::default()),
+            ("a1\n".into(), 5)
+        );
+    }
+
+    #[test]
+    fn a_directory_is_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with("p", Options::default()).unwrap();
+        let err = engine
+            .run_to(&[dir.path().to_path_buf()], Vec::new())
+            .unwrap_err();
+        assert!(err.to_string().starts_with("read error on"), "{err}");
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn quit_exit_codes_are_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_file(dir.path(), "a", "1\n2\n");
+        assert_eq!(
+            run_files("q5", &[&a], Options::default()),
+            ("1\n".into(), 5)
+        );
+        assert_eq!(
+            run_files("2Q7", &[&a], Options::default()),
+            ("1\n".into(), 7)
+        );
+    }
+
+    // -- in-place --
+
+    #[test]
+    fn in_place_edits_and_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = temp_file(dir.path(), "f", "z\n");
+        let engine = engine_with("s/z/Z/", Options::default()).unwrap();
+        assert_eq!(
+            engine
+                .run_in_place(std::slice::from_ref(&f), ".bak")
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Z\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.bak")).unwrap(),
+            "z\n"
+        );
+
+        std::fs::create_dir(dir.path().join("bak")).unwrap();
+        let engine = engine_with("s/Z/W/", Options::default()).unwrap();
+        engine
+            .run_in_place(std::slice::from_ref(&f), "bak/*.old")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bak/f.old")).unwrap(),
+            "Z\n"
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "W\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_names_need_not_be_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        fs::write(&f, "x\n").unwrap();
+        let engine = Engine::new(command::parse("F").unwrap(), &Options::default()).unwrap();
+        engine
+            .run_in_place(
+                std::slice::from_ref(&f),
+                std::ffi::OsStr::from_bytes(b".\xff"),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read(&f).unwrap(),
+            [f.as_os_str().as_bytes(), b"\nx\n"].concat()
+        );
+        let backup = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"caf\xe9.\xff"));
+        assert_eq!(fs::read(backup).unwrap(), b"x\n");
+    }
+
+    #[test]
+    fn in_place_quit_keeps_only_the_output_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = temp_file(dir.path(), "f", "1\n2\n3\n");
+        let engine = engine_with("2q3", Options::default()).unwrap();
+        assert_eq!(
+            engine.run_in_place(std::slice::from_ref(&f), "").unwrap(),
+            3
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "1\n2\n");
+    }
+
+    #[test]
+    fn in_place_keeps_a_missing_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = temp_file(dir.path(), "f", "x");
+        let engine = engine_with("s/x/y/", Options::default()).unwrap();
+        engine.run_in_place(std::slice::from_ref(&f), "").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"y");
+    }
+
+    #[test]
+    fn in_place_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with("p", Options::default()).unwrap();
+        let err = engine
+            .run_in_place(&[dir.path().to_path_buf()], "")
+            .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn in_place_missing_file_is_status_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_with("p", Options::default()).unwrap();
+        assert_eq!(
+            engine.run_in_place(&[dir.path().join("nope")], "").unwrap(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = temp_file(dir.path(), "real", "q\n");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Default (GNU): the link is replaced by the edited file.
+        let engine = engine_with("s/q/Q/", Options::default()).unwrap();
+        engine
+            .run_in_place(std::slice::from_ref(&link), "")
+            .unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "q\n");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "Q\n");
+
+        // --follow-symlinks: the target is edited and the link kept.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let follow = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let engine = engine_with("s/q/R/", follow).unwrap();
+        engine
+            .run_in_place(std::slice::from_ref(&link), "")
+            .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "R\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = temp_file(dir.path(), "f", "p\n");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let engine = engine_with("s/p/P/", Options::default()).unwrap();
+        engine.run_in_place(std::slice::from_ref(&f), "").unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 }
