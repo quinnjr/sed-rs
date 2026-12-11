@@ -535,9 +535,11 @@ impl Parser {
         }
     }
 
+    /// An exit code is truncated to a C `int`, as GNU sed does: `Q
+    /// 4294967297` exits 1, and a number too large for any type exits 255.
     fn parse_exit_code(&mut self) -> Option<i32> {
         self.parse_optional_number()
-            .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+            .map(|n| u64::try_from(n).unwrap_or(u64::MAX) as u32 as i32)
     }
 
     // -- Delimited content parsing --
@@ -1506,6 +1508,14 @@ mod tests {
         assert!(matches!(
             parse("Q 3").unwrap()[0].command,
             Command::QuitNoprint(Some(3))
+        ));
+        assert!(matches!(
+            parse("Q 4294967297").unwrap()[0].command,
+            Command::QuitNoprint(Some(1))
+        ));
+        assert!(matches!(
+            parse("q 99999999999999999999999").unwrap()[0].command,
+            Command::Quit(Some(-1))
         ));
     }
 

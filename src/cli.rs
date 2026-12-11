@@ -61,7 +61,13 @@ pub struct Options {
 
     /// Specify the desired line-wrap length for the `l` command (0 means
     /// never wrap)
-    #[arg(short = 'l', long = "line-length", value_name = "N")]
+    #[arg(
+        short = 'l',
+        long = "line-length",
+        value_name = "N",
+        allow_hyphen_values = true,
+        value_parser = parse_line_length
+    )]
     pub line_length: Option<usize>,
 
     /// Disable GNU behaviour that conflicts with POSIX (`N` on the last
@@ -224,6 +230,24 @@ fn read_script_file(path: &std::path::Path) -> crate::Result<String> {
 /// Values of `-e`, `-f`, `-l` and their long forms are left alone, so a
 /// script that happens to start with `-i` isn't mistaken for the option,
 /// and everything after `--` passes through untouched.
+/// Read an `-l` value the way GNU sed does (C `atoi`): leading blanks, an
+/// optional sign, then digits; anything after them is ignored, no digits
+/// means 0, a negative length means 0 (never wrap), and a huge one
+/// saturates.
+fn parse_line_length(s: &str) -> Result<usize, std::convert::Infallible> {
+    let s = s.trim_start();
+    let (negative, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let mut n: usize = 0;
+    for b in digits.bytes().take_while(u8::is_ascii_digit) {
+        n = n.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+    }
+    Ok(if negative { 0 } else { n })
+}
+
 pub fn preprocess_args(raw: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     // Short options that take no value and may be clustered.
     const FLAGS: &str = "nrEszub";
@@ -408,6 +432,20 @@ mod tests {
             vec!["sed", "p", "--", "-ifile"]
         );
         assert_eq!(pre(&["sed", "p", "-"]), vec!["sed", "p", "-"]);
+    }
+
+    #[test]
+    fn line_length_is_read_like_atoi() {
+        let len = |v: &str| {
+            parse_args(args(&["sed", "-l", v, "l"]))
+                .unwrap()
+                .line_length
+        };
+        assert_eq!(len("5"), Some(5));
+        assert_eq!(len("abc"), Some(0));
+        assert_eq!(len("-5"), Some(0));
+        assert_eq!(len(" 12x"), Some(12));
+        assert_eq!(len("99999999999999999999999"), Some(usize::MAX));
     }
 
     #[test]

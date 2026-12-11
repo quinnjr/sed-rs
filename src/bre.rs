@@ -87,30 +87,90 @@ fn push_literal(out: &mut String, c: char) {
 /// * Bracket expressions follow POSIX: see [`translate_bracket`].
 #[cfg(test)]
 pub(crate) fn translate_pattern(pattern: &str, extended: bool) -> String {
-    translate_pattern_mode(pattern, extended, false)
+    translate_pattern_mode(pattern, extended, false).expect("valid pattern")
+}
+
+/// What the last piece of a pattern was, for the repetition rules.
+#[derive(Clone, Copy, PartialEq)]
+enum Piece {
+    /// Nothing repeatable: the start, an anchor, `\(` or `\|`.
+    None,
+    /// An atom (a character, class, escape or group) without a quantifier.
+    Atom,
+    /// An atom with a quantifier.
+    Quantified,
+}
+
+/// Append quantifier `q` to the atom starting at `atom_start` in `out`.
+/// A second quantifier on the same atom wraps the first in a group, so
+/// `a*?` means `(a*)?` as in POSIX, not Rust's lazy `*?`.
+fn push_quantifier(out: &mut String, q: &str, atom_start: usize, piece: Piece) {
+    if piece == Piece::Quantified {
+        out.insert_str(atom_start, "(?:");
+        out.push(')');
+    }
+    out.push_str(q);
+}
+
+/// Read an interval's bounds starting at `chars[i]` (just after the
+/// opening brace) up to `close` (`\}` in BRE, `}` in ERE). Returns the
+/// interval in Rust syntax and the index after it, or `None` if it isn't
+/// a well-formed interval.
+fn read_interval(chars: &[char], i: usize, bre: bool) -> Option<(String, usize)> {
+    let mut j = i;
+    let mut q = String::from("{");
+    while let Some(&c) = chars.get(j) {
+        if c.is_ascii_digit() || c == ',' {
+            q.push(c);
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    let closed = if bre {
+        chars.get(j) == Some(&'\\') && chars.get(j + 1) == Some(&'}')
+    } else {
+        chars.get(j) == Some(&'}')
+    };
+    if !closed || q.len() == 1 {
+        return None;
+    }
+    q.push('}');
+    Some((q, j + if bre { 2 } else { 1 }))
 }
 
 /// [`translate_pattern`], for the `M` (multi-line) mode when `multiline`
 /// is set: there, as in GNU sed, a negated bracket expression doesn't
 /// match a newline (and `.` doesn't either, which the regex builder sees
-/// to).
-pub(crate) fn translate_pattern_mode(pattern: &str, extended: bool, multiline: bool) -> String {
+/// to). An error is a pattern GNU rejects that the regex crate would
+/// accept.
+pub(crate) fn translate_pattern_mode(
+    pattern: &str,
+    extended: bool,
+    multiline: bool,
+) -> Result<String, String> {
+    const BAD_REPEAT: &str = "Invalid preceding regular expression";
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut i = 0;
     // BRE bookkeeping: `^` anchors and a leading `*` is literal only at the
     // start of the pattern or of a subexpression (after `\(` or `\|`).
     let mut at_subexpr_start = true;
-    // Whether a repeatable atom precedes the current position.
-    let mut prev_atom = false;
+    // The last piece, and where in `out` its atom starts.
+    let mut piece = Piece::None;
+    let mut atom_start = 0;
+    // Where in `out` each open group starts.
+    let mut groups: Vec<usize> = Vec::new();
 
     while i < chars.len() {
         let c = chars[i];
+        let item_start = out.len();
+        // What this item is; `None` for an anchor or other non-atom.
+        let mut next_piece = Piece::Atom;
         match c {
             '\\' if i + 1 < chars.len() => {
                 let next = chars[i + 1];
                 i += 2;
-                let mut atom = true;
                 match next {
                     'x' | 'o' | 'd' => match parse_escape_value(next, &chars, &mut i) {
                         Some(v) => push_value(&mut out, v),
@@ -126,63 +186,74 @@ pub(crate) fn translate_pattern_mode(pattern: &str, extended: bool, multiline: b
                         }
                         None => out.push('c'),
                     },
-                    '(' | '|' if !extended => {
-                        out.push(next);
+                    '(' if !extended => {
+                        out.push('(');
+                        groups.push(item_start);
                         at_subexpr_start = true;
-                        prev_atom = false;
+                        piece = Piece::None;
                         continue;
                     }
-                    ')' if !extended => out.push(')'),
-                    '{' if !extended => {
-                        if prev_atom {
-                            // An interval: copy its bounds up to `\}`.
-                            out.push('{');
-                            while i < chars.len() && chars[i] != '\\' {
-                                out.push(chars[i]);
-                                i += 1;
-                            }
-                            // Without its `\}` the interval is left open
-                            // for the regex compiler to reject.
-                            if chars.get(i + 1) == Some(&'}') {
-                                i += 2;
-                                out.push('}');
-                            }
-                            atom = false;
-                        } else {
-                            // GNU rejects an interval with nothing to
-                            // repeat; a bare `{` makes the regex crate do
-                            // the same.
-                            out.push('{');
+                    '|' if !extended => {
+                        out.push('|');
+                        at_subexpr_start = true;
+                        piece = Piece::None;
+                        continue;
+                    }
+                    ')' if !extended => {
+                        out.push(')');
+                        if let Some(start) = groups.pop() {
+                            atom_start = start;
+                            piece = Piece::Atom;
+                            at_subexpr_start = false;
+                            continue;
                         }
                     }
+                    '{' if !extended => match piece {
+                        Piece::Atom => match read_interval(&chars, i, true) {
+                            Some((q, after)) => {
+                                i = after;
+                                push_quantifier(&mut out, &q, atom_start, piece);
+                                next_piece = Piece::Quantified;
+                            }
+                            // Malformed: left open for the regex compiler
+                            // to reject.
+                            None => out.push('{'),
+                        },
+                        Piece::Quantified => return Err(BAD_REPEAT.into()),
+                        // GNU rejects an interval with nothing to repeat;
+                        // a bare `{` makes the regex crate do the same.
+                        Piece::None => out.push('{'),
+                    },
                     '+' | '?' if !extended => {
-                        if prev_atom {
-                            out.push(next);
-                            atom = false;
-                        } else {
+                        if piece == Piece::None {
                             push_literal(&mut out, next);
+                        } else {
+                            push_quantifier(&mut out, &next.to_string(), atom_start, piece);
+                            next_piece = Piece::Quantified;
                         }
                     }
                     'w' | 'W' | 's' | 'S' | 'b' | 'B' | 'n' | 't' | 'r' | 'f' | 'v' | 'a' => {
                         out.push('\\');
                         out.push(next);
-                        atom = !matches!(next, 'b' | 'B');
+                        if matches!(next, 'b' | 'B') {
+                            next_piece = Piece::None;
+                        }
                     }
                     '<' => {
                         out.push_str("\\b{start}");
-                        atom = false;
+                        next_piece = Piece::None;
                     }
                     '>' => {
                         out.push_str("\\b{end}");
-                        atom = false;
+                        next_piece = Piece::None;
                     }
                     '`' => {
                         out.push_str("\\A");
-                        atom = false;
+                        next_piece = Piece::None;
                     }
                     '\'' => {
                         out.push_str("\\z");
-                        atom = false;
+                        next_piece = Piece::None;
                     }
                     // Backreferences: pass through so the regex crate
                     // reports that they are unsupported.
@@ -193,42 +264,33 @@ pub(crate) fn translate_pattern_mode(pattern: &str, extended: bool, multiline: b
                     // Any other escaped character stands for itself.
                     other => push_literal(&mut out, other),
                 }
-                prev_atom = atom;
-                at_subexpr_start = false;
             }
             '\\' => {
                 // Trailing backslash: pass through, regex will reject it.
                 out.push('\\');
                 i += 1;
+                next_piece = Piece::None;
             }
             '\n' => {
                 out.push_str("\\n");
                 i += 1;
-                prev_atom = true;
-                at_subexpr_start = false;
             }
             '[' => {
                 translate_bracket(&chars, &mut i, &mut out, multiline);
-                prev_atom = true;
-                at_subexpr_start = false;
             }
             '(' | ')' | '{' | '}' | '+' | '?' | '|' if !extended => {
                 // Literal in BRE
                 out.push('\\');
                 out.push(c);
                 i += 1;
-                prev_atom = true;
-                at_subexpr_start = false;
             }
             '^' if !extended => {
                 if at_subexpr_start {
                     out.push('^');
-                    prev_atom = false;
+                    next_piece = Piece::None;
                 } else {
                     out.push_str("\\^");
-                    prev_atom = true;
                 }
-                at_subexpr_start = false;
                 i += 1;
             }
             '$' if !extended => {
@@ -239,42 +301,91 @@ pub(crate) fn translate_pattern_mode(pattern: &str, extended: bool, multiline: b
                 );
                 if is_anchor {
                     out.push('$');
-                    prev_atom = false;
+                    next_piece = Piece::None;
                 } else {
                     out.push_str("\\$");
-                    prev_atom = true;
                 }
-                at_subexpr_start = false;
                 i += 1;
             }
-            '*' if !extended && !prev_atom => {
-                // A `*` with nothing to repeat is literal in BRE
-                out.push_str("\\*");
+            '*' if !extended => {
                 i += 1;
-                prev_atom = true;
-                at_subexpr_start = false;
+                match piece {
+                    // A `*` with nothing to repeat is literal in BRE.
+                    Piece::None => out.push_str("\\*"),
+                    Piece::Atom => {
+                        push_quantifier(&mut out, "*", atom_start, piece);
+                        next_piece = Piece::Quantified;
+                    }
+                    Piece::Quantified => return Err(BAD_REPEAT.into()),
+                }
             }
-            '(' | '|' if extended => {
+            '(' if extended => {
+                out.push('(');
+                i += 1;
+                groups.push(item_start);
+                at_subexpr_start = true;
+                piece = Piece::None;
+                continue;
+            }
+            '|' if extended => {
+                out.push('|');
+                i += 1;
+                at_subexpr_start = true;
+                piece = Piece::None;
+                continue;
+            }
+            ')' if extended => {
+                out.push(')');
+                i += 1;
+                if let Some(start) = groups.pop() {
+                    atom_start = start;
+                    piece = Piece::Atom;
+                    at_subexpr_start = false;
+                    continue;
+                }
+            }
+            '*' | '+' | '?' if extended && piece != Piece::None => {
+                i += 1;
+                push_quantifier(&mut out, &c.to_string(), atom_start, piece);
+                next_piece = Piece::Quantified;
+            }
+            '{' if extended && piece != Piece::None => match read_interval(&chars, i + 1, false) {
+                Some((q, after)) => {
+                    i = after;
+                    push_quantifier(&mut out, &q, atom_start, piece);
+                    next_piece = Piece::Quantified;
+                }
+                None => {
+                    out.push('{');
+                    i += 1;
+                }
+            },
+            '^' | '$' if extended => {
                 out.push(c);
                 i += 1;
-                prev_atom = false;
-                at_subexpr_start = true;
+                next_piece = Piece::None;
             }
             c if crate::raw::raw_byte(c).is_some() => {
                 push_literal(&mut out, c);
                 i += 1;
-                prev_atom = true;
-                at_subexpr_start = false;
             }
             _ => {
                 out.push(c);
                 i += 1;
-                prev_atom = !matches!(c, '*' | '^') && !(extended && matches!(c, '+' | '?' | '$'));
-                at_subexpr_start = false;
+                // An ERE quantifier with nothing to repeat is passed on
+                // for the regex compiler to judge.
+                if extended && matches!(c, '*' | '+' | '?' | '{') {
+                    next_piece = Piece::None;
+                }
             }
         }
+        if next_piece == Piece::Atom {
+            atom_start = item_start;
+        }
+        piece = next_piece;
+        at_subexpr_start = false;
     }
-    out
+    Ok(out)
 }
 
 /// Translate a bracket expression starting at `chars[*i] == '['`, leaving
@@ -552,10 +663,52 @@ mod tests {
     }
 
     #[test]
+    fn stacked_quantifiers_wrap_the_first() {
+        // GNU: `\?`/`\+` may follow a BRE quantifier; every ERE stacking
+        // is allowed and greedy.
+        assert_eq!(translate_pattern(r"a\+\?b", false), "(?:a+)?b");
+        assert_eq!(translate_pattern(r"a*\?", false), "(?:a*)?");
+        assert_eq!(translate_pattern(r"\(ab\)*\+", false), "(?:(ab)*)+");
+        assert_eq!(translate_pattern(r"a\{1\}\?", false), "(?:a{1})?");
+        assert_eq!(translate_pattern(r"x[ab]*\?", false), "x(?:[ab]*)?");
+        assert_eq!(translate_pattern("a*?", true), "(?:a*)?");
+        assert_eq!(translate_pattern("a+?b", true), "(?:a+)?b");
+        assert_eq!(translate_pattern("a{2}*", true), "(?:a{2})*");
+        assert_eq!(translate_pattern("(a)*?", true), "(?:(a)*)?");
+        assert_eq!(translate_pattern("a**?", true), "(?:(?:a*)*)?");
+        // Unchanged: single quantifiers and literal stars.
+        assert_eq!(translate_pattern(r"a*b\{2,3\}", false), "a*b{2,3}");
+        assert_eq!(translate_pattern(r"^*a\(*b\)", false), r"^\*a(\*b)");
+    }
+
+    #[test]
+    fn bre_star_or_interval_after_a_quantifier_is_an_error() {
+        for p in [
+            r"a**",
+            r"a\+*",
+            r"a\?*",
+            r"a\{2\}*",
+            r"a*\{2\}",
+            r"a\{1\}\{2\}",
+        ] {
+            assert!(translate_pattern_mode(p, false, false).is_err(), "{p}");
+        }
+    }
+
+    #[test]
     fn multiline_negated_class_excludes_newline() {
-        assert_eq!(translate_pattern_mode("[^a]", false, true), r"[^a\n]");
-        assert_eq!(translate_pattern_mode(r"[^\xe9]", false, true), r"[^\n]");
-        assert_eq!(translate_pattern_mode("[^a]", false, false), "[^a]");
+        assert_eq!(
+            translate_pattern_mode("[^a]", false, true).unwrap(),
+            r"[^a\n]"
+        );
+        assert_eq!(
+            translate_pattern_mode(r"[^\xe9]", false, true).unwrap(),
+            r"[^\n]"
+        );
+        assert_eq!(
+            translate_pattern_mode("[^a]", false, false).unwrap(),
+            "[^a]"
+        );
     }
 
     #[test]

@@ -553,6 +553,14 @@ impl Engine {
         ctx: &mut RunCtx,
     ) -> Result<Option<i32>> {
         let mut state = State::new(self.commands.len());
+        // A `0,/re/` range is open before the first line, so its regex can
+        // end it on line 1, and it doesn't depend on the command running
+        // on line 1 (it may be in a block, or the line taken by `N`).
+        for (slot, cmd) in state.range.iter_mut().zip(&self.commands) {
+            if let CompiledAddressKind::Range(CompiledAddress::Line(0), _) = cmd.address.kind {
+                *slot = RangeState::Active { end_line: None };
+            }
+        }
         // `R` files start over with each separate input (GNU rewinds them
         // per file under -s/-i); in one continuous stream this runs once.
         ctx.r_readers.clear();
@@ -983,16 +991,7 @@ impl Engine {
                         matched
                     }
                     RangeState::Inactive => {
-                        // `0,/re/` is in range from before the first line,
-                        // so the regex can end it on line 1.
-                        let zero_start =
-                            matches!(start, CompiledAddress::Line(0)) && state.line_number == 1;
-                        if zero_start {
-                            if !self.addr_matches_line(end, state, input)? {
-                                state.range[cmd_index] = RangeState::Active { end_line: None };
-                            }
-                            true
-                        } else if self.addr_matches_line(start, state, input)? {
+                        if self.addr_matches_line(start, state, input)? {
                             // Per POSIX the end address is not checked on the
                             // start line, except that a line-number end at or
                             // before it closes the range at once.
@@ -1007,7 +1006,7 @@ impl Engine {
                             };
                             if !one_line {
                                 let end_line = match end {
-                                    CompiledAddress::Following(n) => Some(line + n),
+                                    CompiledAddress::Following(n) => Some(line.saturating_add(*n)),
                                     _ => None,
                                 };
                                 state.range[cmd_index] = RangeState::Active { end_line };
@@ -1671,7 +1670,8 @@ impl Compiler {
             }
             return Ok(None);
         }
-        let translated = translate_pattern_mode(pattern, self.extended, multiline);
+        let translated =
+            translate_pattern_mode(pattern, self.extended, multiline).map_err(Error::Parse)?;
         let re = RegexBuilder::new(&translated)
             .case_insensitive(case_insensitive)
             .multi_line(multiline)
@@ -2953,6 +2953,27 @@ mod tests {
         assert_eq!(run_sed("N;s/a[^x]b/X/M", "a\nb\n"), "a\nb\n");
         assert_eq!(run_sed_opts("N;/a.b/Mp", "a\nb\n", true), "");
         assert_eq!(run_sed_opts("N;/a.b/p", "a\nb\n", true), "a\nb\n");
+    }
+
+    #[test]
+    fn zero_start_range_is_open_from_the_start() {
+        // GNU sed 4.9: line 1 taken by `N`, or the command not run on it.
+        assert_eq!(run_sed("$!N;0,/b/d", "a\nb\nc\n"), "c\n");
+        assert_eq!(run_sed("2,${0,/c/d}", "a\nb\nc\n"), "a\n");
+        assert_eq!(run_sed("0,/a/d", "a\nb\nc\n"), "b\nc\n");
+        assert_eq!(run_sed("0,/b/s/^/X/", "a\nb\nb\n"), "Xa\nXb\nb\n");
+    }
+
+    #[test]
+    fn huge_relative_range_end_does_not_overflow() {
+        assert_eq!(
+            run_sed_opts("1,+18446744073709551615p", "a\nb\n", true),
+            "a\nb\n"
+        );
+        assert_eq!(
+            run_sed_opts("1,+99999999999999999999999p", "a\n", true),
+            "a\n"
+        );
     }
 
     #[test]
