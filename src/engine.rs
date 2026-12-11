@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
-use crate::bre::{control_char, parse_escape_value, translate_pattern_mode};
+use crate::bre::{parse_control, parse_escape_value, translate_pattern_mode};
 use crate::cli::Options;
 use crate::command::{Address, AddressRange, Command, SedCommand};
 use crate::error::{Error, Result};
@@ -308,6 +308,7 @@ impl Engine {
         let mut compiler = Compiler {
             extended: options.extended_regexp,
             sandbox: options.sandbox,
+            null_data: options.null_data,
             commands: Vec::new(),
             labels: HashMap::new(),
             regexes: Vec::new(),
@@ -408,7 +409,8 @@ impl Engine {
         let mut quit = None;
         if self.separate {
             for source in sources {
-                let mut input = Input::new(vec![source], self.delimiter());
+                let mut input =
+                    Input::new(vec![source], self.delimiter()).unbuffered(self.unbuffered);
                 let result = self.process_input(&mut input, &mut out, &mut ctx);
                 ctx.bad_input |= input.bad_input;
                 quit = result?;
@@ -417,7 +419,7 @@ impl Engine {
                 }
             }
         } else {
-            let mut input = Input::new(sources, self.delimiter());
+            let mut input = Input::new(sources, self.delimiter()).unbuffered(self.unbuffered);
             let result = self.process_input(&mut input, &mut out, &mut ctx);
             ctx.bad_input |= input.bad_input;
             quit = result?;
@@ -1072,12 +1074,11 @@ fn branch(target: Option<usize>) -> Flow {
     }
 }
 
+/// The exit status: 2 if an input file couldn't be read (GNU reports that
+/// even when the script then quits with a code of its own), else the `q`
+/// or `Q` code, else 0.
 fn exit_status(quit: Option<i32>, bad_input: bool) -> i32 {
-    match quit {
-        Some(code) if code != 0 => code,
-        _ if bad_input => 2,
-        _ => 0,
-    }
+    if bad_input { 2 } else { quit.unwrap_or(0) }
 }
 
 /// Run `command` with `sh -c` and return its standard output.
@@ -1156,7 +1157,42 @@ type RawLine = (Vec<u8>, bool, Vec<u8>);
 
 /// An open input: the reader, its name for messages, and its name as
 /// bytes for `F`.
-type OpenInput<'r> = (Box<dyn BufRead + 'r>, String, Vec<u8>);
+type OpenInput<'r> = (Reader<'r>, String, Vec<u8>);
+
+/// The reader of an open input. Standard input keeps its concrete type, so
+/// what sed has buffered but not used can be given back when it stops
+/// early (see `Input`'s `Drop`).
+enum Reader<'r> {
+    Boxed(Box<dyn BufRead + 'r>),
+    Stdin(io::BufReader<fs::File>),
+}
+
+impl Reader<'_> {
+    fn read_until(&mut self, delimiter: u8, buf: &mut Vec<u8>) -> io::Result<usize> {
+        match self {
+            Reader::Boxed(r) => r.read_until(delimiter, buf),
+            Reader::Stdin(r) => r.read_until(delimiter, buf),
+        }
+    }
+}
+
+/// Open standard input. On Unix it is read through a duplicate of fd 0,
+/// which shares its file offset, so sed can put a seekable stdin back after
+/// the last line it used, as GNU sed does (`(sed 1q; cat) < file`). With
+/// `-u` it is read a byte at a time, so even a pipe isn't read past the
+/// lines used (`printf 'a\nb\n' | (sed -u 1q; cat)`).
+fn open_stdin<'r>(unbuffered: bool) -> Reader<'r> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        if let Ok(fd) = io::stdin().as_fd().try_clone_to_owned() {
+            let capacity = if unbuffered { 1 } else { 64 * 1024 };
+            return Reader::Stdin(io::BufReader::with_capacity(capacity, fs::File::from(fd)));
+        }
+    }
+    let _ = unbuffered;
+    Reader::Boxed(Box::new(io::BufReader::new(io::stdin())))
+}
 
 /// Reads lines from a list of sources as one stream, one line ahead, so
 /// the `$` address can tell the last line even when the files after it are
@@ -1167,8 +1203,31 @@ struct Input<'r> {
     /// A line read ahead by `is_last`.
     lookahead: Option<RawLine>,
     delimiter: u8,
+    /// `-u`: read standard input a byte at a time.
+    unbuffered: bool,
     /// An input file could not be opened (exit status 2).
     bad_input: bool,
+}
+
+impl Drop for Input<'_> {
+    /// Give back the part of standard input that was read but not used:
+    /// the reader's buffer and a line read ahead from it. This only works
+    /// when stdin is seekable; on a pipe the seek fails and nothing happens.
+    fn drop(&mut self) {
+        use std::io::Seek;
+        if let Some((Reader::Stdin(reader), _, _)) = &mut self.current {
+            let mut unused = reader.buffer().len();
+            // A look-ahead line comes from the open input (the reader moves
+            // on to the next source only at the end of this one).
+            if let Some((data, chomped, _)) = &self.lookahead {
+                unused += data.len() + usize::from(*chomped);
+            }
+            if unused > 0 {
+                let back = i64::try_from(unused).unwrap_or(i64::MAX);
+                let _ = reader.get_mut().seek(io::SeekFrom::Current(-back));
+            }
+        }
+    }
 }
 
 impl<'r> Input<'r> {
@@ -1178,8 +1237,15 @@ impl<'r> Input<'r> {
             current: None,
             lookahead: None,
             delimiter,
+            unbuffered: false,
             bad_input: false,
         }
+    }
+
+    /// Read standard input a byte at a time (`-u`).
+    fn unbuffered(mut self, yes: bool) -> Self {
+        self.unbuffered = yes;
+        self
     }
 
     /// The next raw line from whichever source still has one.
@@ -1213,19 +1279,15 @@ impl<'r> Input<'r> {
             match self.sources.pop_front() {
                 None => return Ok(None),
                 Some(Source::Stdin) => {
-                    self.current = Some((
-                        Box::new(io::BufReader::new(io::stdin())),
-                        "-".into(),
-                        b"-".to_vec(),
-                    ));
+                    self.current = Some((open_stdin(self.unbuffered), "-".into(), b"-".to_vec()));
                 }
                 Some(Source::Reader(reader, name, bytes)) => {
-                    self.current = Some((reader, name, bytes));
+                    self.current = Some((Reader::Boxed(reader), name, bytes));
                 }
                 Some(Source::Path(path)) => match fs::File::open(&path) {
                     Ok(file) => {
                         self.current = Some((
-                            Box::new(io::BufReader::new(file)),
+                            Reader::Boxed(Box::new(io::BufReader::new(file))),
                             path.display().to_string(),
                             raw::path_bytes(&path),
                         ));
@@ -1369,11 +1431,8 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
             'a' => lit.push(0x07),
             'f' => lit.push(0x0C),
             'v' => lit.push(0x0B),
-            'c' => match chars.get(i).copied().and_then(control_char) {
-                Some(v) => {
-                    i += 1;
-                    push_value_bytes(&mut lit, v);
-                }
+            'c' => match parse_control(&chars, &mut i) {
+                Some(v) => push_value_bytes(&mut lit, v),
                 None => lit.push(b'c'),
             },
             'x' | 'o' | 'd' => match parse_escape_value(next, &chars, &mut i) {
@@ -1576,6 +1635,7 @@ type Unresolved = (CompiledSedCommand, Option<String>);
 struct Compiler {
     extended: bool,
     sandbox: bool,
+    null_data: bool,
     commands: Vec<Unresolved>,
     labels: HashMap<String, usize>,
     regexes: Vec<Regex>,
@@ -1669,7 +1729,9 @@ impl Compiler {
             translate_pattern_mode(pattern, self.extended, multiline).map_err(Error::Parse)?;
         let re = RegexBuilder::new(&translated)
             .case_insensitive(case_insensitive)
-            .multi_line(multiline)
+            // With -z, GNU's `M` no longer anchors `^`/`$` at newlines (but
+            // `.` and `[^...]` still stop at them).
+            .multi_line(multiline && !self.null_data)
             // In sed the pattern space is one string: `.` matches the
             // newlines that `N` and `G` put into it, except in multi-line
             // (`M`) mode, where each line is matched on its own (GNU).
@@ -3002,6 +3064,54 @@ mod tests {
     }
 
     #[test]
+    fn numeric_escapes_keep_the_low_byte() {
+        // GNU sed 4.9
+        assert_eq!(run_bytes(r"s/a/\o777/", b"a\n"), b"\xff\n");
+        assert_eq!(run_bytes(r"s/a/\d300/", b"a\n"), b",\n");
+        assert_eq!(run_bytes(r"s/\o777/X/", b"\xff\n"), b"X\n");
+    }
+
+    #[test]
+    fn control_backslash_uses_both_backslashes() {
+        assert_eq!(run_bytes(r"s/a/\c\\/", b"a\n"), b"\x1c\n");
+        assert_eq!(run_bytes(r"s/\c\\/X/", b"a\x1cb\n"), b"aXb\n");
+        assert_eq!(run_bytes(r"s/[\c\\]/X/", b"a\x1cb\n"), b"aXb\n");
+    }
+
+    #[test]
+    fn intervals_may_omit_the_minimum() {
+        assert_eq!(run_sed(r"s/a\{,2\}/X/g", "aab\n"), "XbX\n");
+        let ere = || Options {
+            extended_regexp: true,
+            ..Options::default()
+        };
+        assert_eq!(run_with("s/a{,2}/X/g", "aab\n", ere()), "XbX\n");
+        assert_eq!(run_with("s/a{,}/X/g", "a{,}\n", ere()), "X{X,X}X\n");
+    }
+
+    #[test]
+    fn bad_bracket_elements_are_rejected() {
+        let msg = |s: &str| script_err(s).to_string();
+        assert!(msg("s/[[:foo:]]/X/").contains("Invalid character class name"));
+        assert!(msg("s/[[.hyphen.]]/X/").contains("Invalid collation character"));
+        assert!(msg("s/[[=ab=]]/X/").contains("Invalid collation character"));
+        assert_eq!(run_sed("s/[[.-.]]/X/g", "a-b\n"), "aXb\n");
+        assert_eq!(run_sed("s/[[:digit:][:alpha:]]/X/g", "a1-\n"), "XX-\n");
+    }
+
+    #[test]
+    fn null_data_multiline_does_not_anchor_at_newlines() {
+        let z = Options {
+            null_data: true,
+            ..Options::default()
+        };
+        // GNU sed 4.9
+        assert_eq!(run_with("s/^/X/Mg", "a\nb\n", z.clone()), "Xa\nb\n");
+        assert_eq!(run_with("s/$/X/Mg", "a\nb\n", z.clone()), "a\nb\nX");
+        assert_eq!(run_with("s/a.b/X/M", "a\nb\n", z), "a\nb\n");
+    }
+
+    #[test]
     fn duplicate_label_branches_to_the_last_definition() {
         // GNU sed 4.9
         assert_eq!(
@@ -3307,9 +3417,15 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(run_files("$p", &[&a, &missing], quiet), ("a1\n".into(), 2));
-        // A q exit code wins over the unreadable-file status.
+        // GNU sed 4.9: once a file couldn't be read, the status is 2 even
+        // if the script then quits with a code...
         assert_eq!(
             run_files("q5", &[&missing, &a], Options::default()),
+            ("a1\n".into(), 2)
+        );
+        // ...but a file never opened (the script quit first) is no error.
+        assert_eq!(
+            run_files("q5", &[&a, &missing], Options::default()),
             ("a1\n".into(), 5)
         );
     }

@@ -1,4 +1,4 @@
-use crate::bre::{control_char, parse_escape_value};
+use crate::bre::{parse_control, parse_escape_value};
 use crate::error::{Error, Result};
 
 // ---------------------------------------------------------------------------
@@ -665,13 +665,16 @@ impl Parser {
             'r' => '\r',
             't' => '\t',
             'v' => '\x0B',
-            'c' => match self.peek().and_then(control_char).and_then(char::from_u32) {
-                Some(ch) => {
-                    self.advance();
-                    ch
+            'c' => {
+                let mut i = self.pos;
+                match parse_control(&self.chars, &mut i).and_then(char::from_u32) {
+                    Some(ch) => {
+                        self.pos = i;
+                        ch
+                    }
+                    None => 'c',
                 }
-                None => 'c',
-            },
+            }
             'x' | 'o' | 'd' => {
                 let mut i = self.pos;
                 match parse_escape_value(c, &self.chars, &mut i) {

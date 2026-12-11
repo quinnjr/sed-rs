@@ -37,13 +37,28 @@ pub(crate) fn parse_escape_value(kind: char, chars: &[char], i: &mut usize) -> O
         'o' => (8, 3),
         _ => (10, 3),
     };
-    parse_digits(chars, i, radix, max)
+    // GNU keeps the low byte of a larger value: `\o777` is 0xFF and
+    // `\d300` is 0x2C.
+    parse_digits(chars, i, radix, max).map(|v| v & 0xFF)
 }
 
 /// Decode a GNU `\cX` control escape: `X` is upper-cased and its bit 6
 /// flipped, so `\cA` and `\ca` are both 0x01 and `\c?` is DEL.
 pub(crate) fn control_char(c: char) -> Option<u32> {
     c.is_ascii().then(|| (c.to_ascii_uppercase() as u32) ^ 0x40)
+}
+
+/// Decode the `X` of `\cX` at `chars[*i]`, advancing past it. `\c\\` (an
+/// escaped backslash) is control-backslash, 0x1C, and uses both
+/// backslashes.
+pub(crate) fn parse_control(chars: &[char], i: &mut usize) -> Option<u32> {
+    let c = *chars.get(*i)?;
+    let v = control_char(c)?;
+    *i += 1;
+    if c == '\\' && chars.get(*i) == Some(&'\\') {
+        *i += 1;
+    }
+    Some(v)
 }
 
 /// Emit a character given by numeric value outside a bracket expression.
@@ -135,6 +150,10 @@ fn read_interval(chars: &[char], i: usize, bre: bool) -> Option<(String, usize)>
     if !closed || q.len() == 1 {
         return None;
     }
+    // GNU allows a missing minimum (`{,n}`, `{,}`); the regex crate needs it.
+    if q.as_bytes()[1] == b',' {
+        q.insert(1, '0');
+    }
     q.push('}');
     Some((q, j + if bre { 2 } else { 1 }))
 }
@@ -179,11 +198,8 @@ pub(crate) fn translate_pattern_mode(
                         None if next == 'd' => out.push_str("\\d"),
                         None => out.push(next),
                     },
-                    'c' => match chars.get(i).copied().and_then(control_char) {
-                        Some(v) => {
-                            i += 1;
-                            push_value(&mut out, v);
-                        }
+                    'c' => match parse_control(&chars, &mut i) {
+                        Some(v) => push_value(&mut out, v),
                         None => out.push('c'),
                     },
                     '(' if !extended => {
@@ -276,7 +292,7 @@ pub(crate) fn translate_pattern_mode(
                 i += 1;
             }
             '[' => {
-                translate_bracket(&chars, &mut i, &mut out, multiline);
+                translate_bracket(&chars, &mut i, &mut out, multiline)?;
             }
             '(' | ')' | '{' | '}' | '+' | '?' | '|' if !extended => {
                 // Literal in BRE
@@ -403,7 +419,12 @@ pub(crate) fn translate_pattern_mode(
 ///
 /// A list holding raw bytes above 0x7F (from `\xHH` and friends) is
 /// wrapped in `(?-u:...)` so it matches bytes, as in GNU sed.
-fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline: bool) {
+fn translate_bracket(
+    chars: &[char],
+    i: &mut usize,
+    out: &mut String,
+    multiline: bool,
+) -> Result<(), String> {
     // Members that are characters go in a Unicode class; raw bytes (from
     // `\xHH` above 0x7F, or script bytes that aren't UTF-8) go in a separate
     // byte class, since one class can't hold both.
@@ -452,6 +473,13 @@ fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline:
             }
             let name: String = chars[start..end.min(chars.len())].iter().collect();
             let mut name_chars = name.chars();
+            let terminated = end < chars.len();
+            if terminated && kind == ':' && !POSIX_CLASSES.contains(&name.as_str()) {
+                return Err("Invalid character class name".into());
+            }
+            if terminated && kind != ':' && name.chars().count() != 1 {
+                return Err("Invalid collation character".into());
+            }
             match (kind, name_chars.next(), name_chars.next()) {
                 ('.' | '=', Some(single), None) => {
                     let mut text = String::new();
@@ -512,9 +540,10 @@ fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline:
                     Some(v)
                 }
                 Some('c') => {
-                    let v = chars.get(*i + 1).copied().and_then(control_char);
+                    let mut j = *i + 1;
+                    let v = parse_control(chars, &mut j);
                     if v.is_some() {
-                        *i += 2;
+                        *i = j;
                     }
                     Some(v)
                 }
@@ -620,7 +649,7 @@ fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline:
             out.push('^');
         }
         out.push_str(&members);
-        return;
+        return Ok(());
     }
     if negated {
         // A negated class matches one whole character not listed. Bytes that
@@ -641,7 +670,14 @@ fn translate_bracket(chars: &[char], i: &mut usize, out: &mut String, multiline:
     } else {
         out.push_str(&format!("(?:[{members}]|(?-u:[{bytes}]))"));
     }
+    Ok(())
 }
+
+/// The POSIX character class names (all of which the regex crate knows).
+const POSIX_CLASSES: [&str; 12] = [
+    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+    "upper", "xdigit",
+];
 
 #[cfg(test)]
 mod tests {

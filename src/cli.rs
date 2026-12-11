@@ -190,15 +190,37 @@ impl Options {
         let mut script = String::new();
         for source in sources {
             match source {
-                ScriptSource::Expression(s) => script.push_str(&s),
-                ScriptSource::File(path) => script.push_str(&read_script_file(&path)?),
-            }
-            if !script.ends_with('\n') {
-                script.push('\n');
+                // Each -e is one line of script, even an empty one, so
+                // `-e 'a\' -e ''` appends an empty line (GNU); a text left
+                // open by a trailing backslash continues into the next -e.
+                ScriptSource::Expression(s) => {
+                    script.push_str(&s);
+                    script.push('\n');
+                }
+                ScriptSource::File(path) => {
+                    let text = read_script_file(&path)?;
+                    script.push_str(&text);
+                    if !text.ends_with('\n') {
+                        script.push('\n');
+                    } else if ends_in_continuation(&text) {
+                        // A file ending inside a/i/c text (`...\` + newline)
+                        // ends that text with an empty line, and what follows
+                        // is new commands (GNU).
+                        script.push('\n');
+                    }
+                }
             }
         }
         Ok((script, self.args.iter().map(PathBuf::from).collect()))
     }
+}
+
+/// Whether `text` (ending in a newline) ends with a backslash-newline
+/// continuation: an odd number of backslashes before the final newline.
+fn ends_in_continuation(text: &str) -> bool {
+    let body = &text[..text.len() - 1];
+    let backslashes = body.len() - body.trim_end_matches('\\').len();
+    backslashes % 2 == 1
 }
 
 fn read_script_file(path: &std::path::Path) -> crate::Result<String> {
@@ -446,6 +468,33 @@ mod tests {
         assert_eq!(len("-5"), Some(0));
         assert_eq!(len(" 12x"), Some(12));
         assert_eq!(len("99999999999999999999999"), Some(usize::MAX));
+    }
+
+    #[test]
+    fn script_chunks_join_like_gnu() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("j.sed");
+        let script = |extra: &[&str], file: &str| {
+            std::fs::write(&f, file).unwrap();
+            let mut argv = vec!["sed", "-f", f.to_str().unwrap()];
+            argv.extend_from_slice(extra);
+            parse_args(args(&argv))
+                .unwrap()
+                .script_and_files()
+                .unwrap()
+                .0
+        };
+        // A file ending in a text continuation ends the text there.
+        assert_eq!(
+            script(&["-e", "bar"], "a\\\nfoo\\\n"),
+            "a\\\nfoo\\\n\nbar\n"
+        );
+        assert_eq!(script(&[], "a\\\n"), "a\\\n\n");
+        // An escaped backslash at the end is not a continuation.
+        assert_eq!(script(&[], "a foo\\\\\n"), "a foo\\\\\n");
+        // Every -e is a line of its own, even an empty one.
+        let o = parse_args(args(&["sed", "-e", "a\\", "-e", ""])).unwrap();
+        assert_eq!(o.script_and_files().unwrap().0, "a\\\n\n");
     }
 
     #[test]

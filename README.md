@@ -79,7 +79,7 @@ find . -name '*.txt' -print0 | sed -z 's/\n/ /g'
 | `-s`, `--separate` | Treat input files as separate streams rather than one |
 | `-z`, `--null-data`, `--zero-terminated` | Use NUL (`\0`) as the line separator |
 | `-l N`, `--line-length=N` | Wrap `l` output at `N` columns (default 70; `0` never wraps) |
-| `-u`, `--unbuffered` | Flush output after every line |
+| `-u`, `--unbuffered` | Flush output after every line, and read standard input without reading ahead, so a later reader of a shared stdin gets the rest (`sed -u 1q; cat`) |
 | `--posix` | Turn off GNU behaviour that conflicts with POSIX (`N` on the last line quits without printing); so does the `POSIXLY_CORRECT` environment variable |
 | `--sandbox` | Reject the `e`, `r`, `w` commands and the `e`/`w` flags of `s` |
 | `--follow-symlinks` | With `-i`, edit the file a symlink points to (by default the symlink is replaced, as in GNU sed) |
@@ -99,7 +99,9 @@ Input is processed as bytes, so files that aren't UTF-8 (or aren't text at all) 
 | `1` | Invalid command line, script or regex |
 | `2` | An input file could not be read (sed reports it and carries on with the rest) |
 | `4` | An I/O error at run time, or a branch to an undefined label |
-| *N* | `q N` or `Q N` |
+| *N* | `q N` or `Q N` (unless an input file could not be read: then 2) |
+
+When `q` or `Q` stops sed early, a seekable standard input (a file, as in `(sed 1q; cat) < file`) is left positioned just after the last line sed used, as GNU sed leaves it.
 
 ### Commands
 
