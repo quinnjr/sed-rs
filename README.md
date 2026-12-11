@@ -186,7 +186,7 @@ Patterns are translated to Rust [`regex`](https://docs.rs/regex) syntax and matc
 
 - **No backreferences in patterns.** The Rust `regex` engine is finite-automaton based, so `\1`-style backreferences *within a match* aren't available. Backreferences in the *replacement* text — `\1`, `&` — work as usual.
 - **`\dNNN` needs digits.** A bare `\d` (no digits following) keeps the Rust regex meaning of "any digit" rather than being an error.
-- **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched). `l` shows printable UTF-8 characters as they are, as GNU `sed` does in a UTF-8 locale, and other bytes as `\ooo`. Bytes that aren't UTF-8 are matched only by naming them (`\xff`, `[\x80-\xff]`), never by `.` or a negated bracket expression. GNU `sed` behaves that way in the C locale; in a UTF-8 locale it rejects byte ranges and lets no bracket expression match such a byte.
+- **No locales.** Text is always treated as UTF-8 (bytes that aren't UTF-8 pass through untouched). `l` shows printable ASCII as it is and every other byte, UTF-8 included, as `\ooo`, as GNU `sed` does. Bytes that aren't UTF-8 are matched only by naming them (`\xff`, `[\x80-\xff]`), never by `.` or a negated bracket expression. GNU `sed` behaves that way in the C locale; in a UTF-8 locale it rejects byte ranges and lets no bracket expression match such a byte.
 - **No `--debug`.** GNU's `--debug` option is not implemented.
 - **Error messages** say what is wrong but not where (GNU adds `-e expression #1, char N:`).
 

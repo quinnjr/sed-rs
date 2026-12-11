@@ -1525,46 +1525,40 @@ fn transliterate(text: &[u8], map: &HashMap<char, char>) -> Vec<u8> {
 
 /// Render the pattern space for `l`: `\\` for backslash, `\a \b \f \n \r \t
 /// \v` for those controls, a three-digit octal escape for every other
-/// non-printable byte (POSIX), printable characters as they are. Lines
+/// byte that isn't printable ASCII (POSIX; GNU treats UTF-8 the same way),
+/// printable ASCII as it is. Lines
 /// longer than `width - 1` columns are broken with a trailing `\`; a width
-/// of 0 or 1 means no wrapping.
+/// of 0 means no wrapping (and 1, as in GNU, breaks before every character).
 fn list_escape(s: &[u8], width: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut col = 0usize;
     let mut emit = |out: &mut Vec<u8>, unit: &[u8], cols: usize| {
-        if width > 1 && col + cols > width - 1 {
+        if width > 0 && col + cols > width - 1 {
             out.extend_from_slice(b"\\\n");
             col = 0;
         }
         out.extend_from_slice(unit);
         col += cols;
     };
-    for chunk in s.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            let named: Option<&[u8]> = match c {
-                '\\' => Some(b"\\\\"),
-                '\x07' => Some(b"\\a"),
-                '\x08' => Some(b"\\b"),
-                '\x0C' => Some(b"\\f"),
-                '\n' => Some(b"\\n"),
-                '\r' => Some(b"\\r"),
-                '\t' => Some(b"\\t"),
-                '\x0B' => Some(b"\\v"),
-                _ => None,
-            };
-            if let Some(unit) = named {
-                emit(&mut out, unit, 2);
-            } else if c.is_control() {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).bytes() {
-                    emit(&mut out, format!("\\{b:03o}").as_bytes(), 4);
-                }
-            } else {
-                let mut buf = [0u8; 4];
-                emit(&mut out, c.encode_utf8(&mut buf).as_bytes(), 1);
-            }
-        }
-        for b in chunk.invalid() {
+    // Byte by byte, as GNU sed does in any locale: printable ASCII as is,
+    // C escapes by name, and every other byte (UTF-8 included) in octal.
+    for &b in s {
+        let named: Option<&[u8]> = match b {
+            b'\\' => Some(b"\\\\"),
+            0x07 => Some(b"\\a"),
+            0x08 => Some(b"\\b"),
+            0x0C => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x0B => Some(b"\\v"),
+            _ => None,
+        };
+        if let Some(unit) = named {
+            emit(&mut out, unit, 2);
+        } else if (0x20..0x7F).contains(&b) {
+            emit(&mut out, &[b], 1);
+        } else {
             emit(&mut out, format!("\\{b:03o}").as_bytes(), 4);
         }
     }
@@ -1633,8 +1627,9 @@ impl Compiler {
                     self.push(CompiledAddressRange::none(), CompiledCommand::ScopeEnd);
                 }
                 Command::Label(name) => {
-                    // GNU keeps the first definition of a duplicated label.
-                    self.labels.entry(name).or_insert(self.commands.len());
+                    // A label defined twice: branches go to the last
+                    // definition, as in GNU sed.
+                    self.labels.insert(name, self.commands.len());
                     self.push(CompiledAddressRange::none(), CompiledCommand::Noop);
                 }
                 Command::Branch(Some(label)) => {
@@ -2993,6 +2988,30 @@ mod tests {
     }
 
     #[test]
+    fn list_wraps_like_gnu() {
+        // GNU sed 4.9
+        assert_eq!(run_sed_opts("l 1", "abc\n", true), "\\\na\\\nb\\\nc$\n");
+        assert_eq!(
+            run_sed_opts("l 3", "abcdefgh\n", true),
+            "ab\\\ncd\\\nef\\\ngh$\n"
+        );
+        assert_eq!(
+            run_sed_opts("l 6", "ab\u{e9}cd\n", true),
+            "ab\\\n\\303\\\n\\251c\\\nd$\n"
+        );
+    }
+
+    #[test]
+    fn duplicate_label_branches_to_the_last_definition() {
+        // GNU sed 4.9
+        assert_eq!(
+            run_sed_opts(":a;s/x/y/;ta;p;:a;s/$/2/p", "x\n", true),
+            "y2\n"
+        );
+        assert_eq!(run_sed("b a;:a;p;:a;q", "1\n2\n"), "1\n");
+    }
+
+    #[test]
     fn empty_regex_takes_no_modifiers() {
         assert!(
             script_err("s//x/I")
@@ -3087,7 +3106,8 @@ mod tests {
             format!("{}\\\n\\001$\n", "a".repeat(69))
         );
         // Printable UTF-8 is shown as is; invalid bytes in octal.
-        assert_eq!(run_sed_opts("l", "é\n", true), "é$\n");
+        // GNU sed 4.9 prints UTF-8 in octal too, even in a UTF-8 locale.
+        assert_eq!(run_sed_opts("l", "é\n", true), "\\303\\251$\n");
         assert_eq!(run_bytes("l;d", b"\xff\n"), b"\\377$\n");
     }
 
