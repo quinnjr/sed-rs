@@ -204,7 +204,9 @@ enum Appended {
     /// `a` text, written as is.
     Text(Vec<u8>),
     /// A line from `R`, written with a newline.
-    Line(Vec<u8>),
+    /// An `R` line, with whether it ended in a delimiter (the file's last
+    /// line may not: GNU then writes it without one).
+    Line(Vec<u8>, bool),
     /// An `r` file, read when the queue is flushed.
     File(PathBuf),
 }
@@ -903,10 +905,11 @@ impl Engine {
                     let mut line = Vec::new();
                     let delimiter = self.delimiter();
                     if reader.read_until(delimiter, &mut line).unwrap_or(0) > 0 {
-                        if line.last() == Some(&delimiter) {
+                        let chomped = line.last() == Some(&delimiter);
+                        if chomped {
                             line.pop();
                         }
-                        state.append_queue.push(Appended::Line(line));
+                        state.append_queue.push(Appended::Line(line, chomped));
                     }
                 }
             }
@@ -1122,7 +1125,9 @@ impl Engine {
         for item in state.append_queue.drain(..) {
             match item {
                 Appended::Text(text) => out.raw(&text)?,
-                Appended::Line(line) => out.line(&line)?,
+                Appended::Line(line, true) => out.line(&line)?,
+                // As read: GNU adds no delimiter, now or before what follows.
+                Appended::Line(line, false) => out.raw(&line)?,
                 // A missing or unreadable file is silently ignored (POSIX).
                 Appended::File(path) => {
                     if let Ok(content) = fs::read(&path) {
@@ -3216,6 +3221,28 @@ mod tests {
     }
 
     #[test]
+    fn round_eleven_review_fixes() {
+        // Bracket escapes (GNU sed 4.9, UTF-8): an escape with no value is
+        // just its letter; escaped high bytes join into one character, and
+        // bytes that don't form one match nothing.
+        assert_eq!(run_sed(r"s/[\x]/X/g", "a\\xb\n"), "a\\Xb\n");
+        assert_eq!(run_sed(r"s/[\o]/X/g", "a\\tb\n"), "a\\tb\n");
+        assert_eq!(run_sed(r"s/[\xc3]/X/g", "aé\n"), "aé\n");
+        assert_eq!(run_sed(r"s/[\xc3\xa9]/X/g", "aé\n"), "aX\n");
+        assert_eq!(run_sed(r"s/[\xc3a]/X/g", "aé\n"), "Xé\n");
+        assert_eq!(
+            run_sed_bytes(r"s/[\xc3]/X/g", b"a\xc3b\n"),
+            b"a\xc3b\n".to_vec()
+        );
+        // An `R` line without a final delimiter is written as read.
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f");
+        fs::write(&f, "c\nd").unwrap();
+        let script = format!("R {}", f.display());
+        assert_eq!(run_sed(&script, "a\nb\nc\n"), "a\nc\nb\ndc\n");
+    }
+
+    #[test]
     fn round_ten_review_fixes() {
         // Case conversion maps one character to one (GNU sed 4.9).
         assert_eq!(
@@ -3452,7 +3479,8 @@ mod tests {
         assert_eq!(run_bytes("s/x/y/g", b"x\xffx\n"), b"y\xffy\n");
         // `\xHH` above 0x7F is a byte, in patterns and replacements.
         assert_eq!(run_bytes(r"s/\xff/\xfe/", b"a\xffb\n"), b"a\xfeb\n");
-        assert_eq!(run_bytes(r"s/[\xff]/X/", b"a\xffb\n"), b"aXb\n");
+        // ...but in a bracket a lone high byte matches nothing (GNU).
+        assert_eq!(run_bytes(r"s/[\xff]/X/", b"a\xffb\n"), b"a\xffb\n");
     }
 
     #[test]

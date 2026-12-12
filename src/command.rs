@@ -592,6 +592,7 @@ impl Parser {
                 // Outside a class the delimiter closes the pattern; inside a
                 // class it is an ordinary member (POSIX/GNU).
                 Some(c) if c == delim && !in_class => return Ok(s),
+                Some('\\') if !in_class && self.at_piece_end() => return err(unterminated),
                 Some('\\') if !in_class => match self.advance() {
                     None => return err(unterminated),
                     // An escaped delimiter is literal, even `n` (GNU).
@@ -662,6 +663,7 @@ impl Parser {
             match self.advance() {
                 None | Some('\n') => return err("unterminated `y' command"),
                 Some(c) if c == delim => return Ok(s),
+                Some('\\') if self.at_piece_end() => return err("unterminated `y' command"),
                 Some('\\') => match self.advance() {
                     None => return err("unterminated `y' command"),
                     Some(c) if c == delim => s.push(c),
@@ -675,6 +677,11 @@ impl Parser {
     /// Decode the character after a backslash in text that is not a regex:
     /// GNU's `\a \f \n \r \t \v`, `\cX`, `\dNNN`, `\oNNN` and `\xHH`; any
     /// other character stands for itself (so `\\` is a backslash).
+    /// Whether the next char is the newline that ends a script piece.
+    fn at_piece_end(&self) -> bool {
+        self.peek() == Some('\n') && self.chunk_ends.contains(&self.pos)
+    }
+
     fn decode_char_escape(&mut self, c: char) -> char {
         match c {
             'a' => '\x07',
@@ -725,6 +732,9 @@ impl Parser {
             match self.advance() {
                 None | Some('\n') => return err("unterminated `s' command"),
                 Some(c) if c == delim => return Ok(s),
+                // A backslash ending an -e piece doesn't continue the
+                // replacement into the next one (GNU).
+                Some('\\') if self.at_piece_end() => return err("unterminated `s' command"),
                 Some('\\') => match self.advance() {
                     None => return err("unterminated `s' command"),
                     Some('\n') => s.push('\n'),
@@ -1481,6 +1491,21 @@ mod tests {
         let cmds = parse("1i\np").unwrap();
         assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
         assert!(matches!(cmds[1].command, Command::Print));
+        // A backslash ending an -e piece doesn't continue `s` or `y`.
+        for (script, end) in [
+            ("s/a/x\\\ny/\n", 6),
+            ("y/a/\\\n/\n", 5),
+            ("s/a\\\n/x/\n", 4),
+        ] {
+            assert!(
+                parse_chunks(script, &[end])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unterminated"),
+                "{script:?}"
+            );
+            assert!(parse(script).is_ok(), "{script:?}");
+        }
         assert!(
             parse_chunks("a\np\n", &[1])
                 .unwrap_err()

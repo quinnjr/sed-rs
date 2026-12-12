@@ -677,17 +677,31 @@ fn translate_bracket(
                 }
             };
             match value {
-                // `\x` etc. without a valid value: a literal backslash, and
-                // the letter is read as a member next.
-                Some(None) => {
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        "\\\\",
-                    );
+                // `\x` etc. without a valid value: GNU drops the backslash,
+                // and the letter is read as a member next.
+                Some(None) => {}
+                // A byte above 0x7F: in a UTF-8 locale GNU joins it with the
+                // escaped bytes after it into one character, and a byte
+                // that doesn't form one matches nothing.
+                Some(Some(v)) if v >= 0x80 => {
+                    let ch = escaped_utf8_char(v, chars, i);
+                    let range_start =
+                        chars.get(*i) == Some(&'-') && chars.get(*i + 1).is_some_and(|c| *c != ']');
+                    if ch.is_none() && (prev_dash || range_start) {
+                        return Err("Invalid collation character".into());
+                    }
+                    if let Some(ch) = ch {
+                        let mut buf = [0u8; 4];
+                        let text = regex::escape(ch.encode_utf8(&mut buf));
+                        add(
+                            &mut members,
+                            &mut bytes,
+                            &mut in_bytes,
+                            prev_dash,
+                            None,
+                            &text,
+                        );
+                    }
                 }
                 Some(Some(v)) => {
                     let byte = u8::try_from(v).ok().filter(|b| *b >= 0x80);
@@ -722,13 +736,14 @@ fn translate_bracket(
                 }
                 '-' => {
                     // A range operator (or a literal at either end): it goes
-                    // with the member before it.
+                    // with the member before it. First in the list it is a
+                    // literal, so no range is pending.
+                    dash = !(members.is_empty() && bytes.is_empty());
                     if in_bytes {
                         bytes.push('-');
                     } else {
                         members.push('-');
                     }
-                    dash = true;
                 }
                 c => {
                     let byte = crate::raw::raw_byte(c);
@@ -769,6 +784,9 @@ fn translate_bracket(
         } else {
             out.push_str(&format!("[^{members}]"));
         }
+    } else if bytes.is_empty() && members.is_empty() {
+        // Every member was dropped: matches nothing.
+        out.push_str("[^\\x00-\\x{10FFFF}]");
     } else if bytes.is_empty() {
         out.push_str(&format!("[{members}]"));
     } else if members.is_empty() {
@@ -777,6 +795,38 @@ fn translate_bracket(
         out.push_str(&format!("(?:[{members}]|(?-u:[{bytes}]))"));
     }
     Ok(())
+}
+
+/// The character a byte above 0x7F from a bracket escape starts, with the
+/// continuation bytes given by the escapes that follow it at `chars[*i..]`
+/// (consumed on success), or `None` if they don't form a valid UTF-8
+/// character (the escapes after it are then left to be read).
+fn escaped_utf8_char(lead: u32, chars: &[char], i: &mut usize) -> Option<char> {
+    let lead = u8::try_from(lead).ok()?;
+    let len = match lead {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let mut buf = vec![lead];
+    let mut j = *i;
+    while buf.len() < len {
+        if chars.get(j) != Some(&'\\') {
+            return None;
+        }
+        let kind = *chars.get(j + 1)?;
+        if !matches!(kind, 'x' | 'o' | 'd') {
+            return None;
+        }
+        let mut k = j + 2;
+        let b = u8::try_from(parse_escape_value(kind, chars, &mut k)?).ok()?;
+        buf.push(b);
+        j = k;
+    }
+    let ch = std::str::from_utf8(&buf).ok()?.chars().next()?;
+    *i = j;
+    Some(ch)
 }
 
 /// The POSIX character class names (all of which the regex crate knows).
@@ -791,15 +841,19 @@ mod tests {
 
     #[test]
     fn bracket_mixes_characters_and_raw_bytes() {
-        assert_eq!(
-            translate_pattern(r"[é\xff]", false),
-            r"(?:[é]|(?-u:[\xFF]))"
-        );
-        assert_eq!(translate_pattern(r"[\xe9]", false), r"(?-u:[\xE9])");
-        assert_eq!(
-            translate_pattern(r"[\x80-\xffa]", false),
-            r"(?:[a]|(?-u:[\x80-\xFF]))"
-        );
+        // A lone high byte forms no character, so it matches nothing (GNU,
+        // UTF-8 locale).
+        assert_eq!(translate_pattern(r"[é\xff]", false), "[é]");
+        assert_eq!(translate_pattern(r"[\xe9]", false), r"[^\x00-\x{10FFFF}]");
+        // ...and as a range endpoint it is an error.
+        for p in [r"[\x80-\xffa]", r"[a-\xff]", r"[\xe9-\xff]"] {
+            assert_eq!(
+                translate_pattern_mode(p, false, false, false).unwrap_err(),
+                "Invalid collation character"
+            );
+        }
+        assert_eq!(translate_pattern(r"[\xc3\xa9-\xc3\xab]", false), "[é-ë]");
+        assert_eq!(translate_pattern(r"[-\xff]", false), "[-]");
         assert_eq!(translate_pattern(r"[^\xe9]", false), "(?s:.)");
         assert_eq!(translate_pattern(r"[^a\xe9]", false), "[^a]");
     }
@@ -942,10 +996,10 @@ mod tests {
         assert_eq!(translate_pattern("[a&&b]", false), r"[a\&\&b]");
         assert_eq!(translate_pattern("[~]", false), r"[\~]");
         assert_eq!(translate_pattern("[!--]", false), r"[!-\-]");
-        assert_eq!(translate_pattern(r"[\d]", false), r"[\\d]");
+        assert_eq!(translate_pattern(r"[\d]", false), "[d]");
         // GNU reads `\c]` as a control character, leaving the class open.
         assert_eq!(translate_pattern(r"[\c]", false), r"[\x{1D}");
-        assert_eq!(translate_pattern(r"[\x]", false), r"[\\x]");
+        assert_eq!(translate_pattern(r"[\x]", false), "[x]");
         assert_eq!(translate_pattern("[[.a.]]", false), "[a]");
         assert_eq!(translate_pattern("[[=-=]]", false), r"[\-]");
     }
@@ -953,7 +1007,8 @@ mod tests {
     #[test]
     fn bracket_char_escapes_and_raw_bytes() {
         assert_eq!(translate_pattern(r"[\x41]", false), r"[\x{41}]");
-        assert_eq!(translate_pattern(r"[\xff]", false), r"(?-u:[\xFF])");
+        assert_eq!(translate_pattern(r"[\xff]", false), r"[^\x00-\x{10FFFF}]");
+        assert_eq!(translate_pattern(r"[\xc3\xa9]", false), "[é]");
         assert_eq!(translate_pattern(r"[\cA]", false), r"[\x{1}]");
     }
 
