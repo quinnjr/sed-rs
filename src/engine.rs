@@ -589,6 +589,9 @@ impl Engine {
 
         while let Some(line) = input.read_line()? {
             state.line_number += 1;
+            // The `t` flag is reset whenever input is read (here and by
+            // `n`/`N`), but not by a `D` restart (POSIX/GNU).
+            state.last_sub_success = false;
             state.pattern_space = line.data;
             state.chomped = line.chomped;
             state.filename = line.filename;
@@ -643,9 +646,6 @@ impl Engine {
         ctx: &mut RunCtx,
     ) -> Result<Flow> {
         let mut pc: usize = 0;
-
-        // The `t` flag is reset when a new line of input is read.
-        state.last_sub_success = false;
 
         while pc < self.commands.len() {
             let cmd = &self.commands[pc];
@@ -963,6 +963,7 @@ impl Engine {
     fn read_next(&self, state: &mut State, input: &mut Input<'_>, append: bool) -> Result<()> {
         if let Some(line) = input.read_line()? {
             state.line_number += 1;
+            state.last_sub_success = false;
             state.chomped = line.chomped;
             state.filename = line.filename;
             if append {
@@ -3228,6 +3229,17 @@ mod tests {
         assert_eq!(left("0~3,~2p;n"), "3 5 9 11 ");
         assert_eq!(left("/1/,~4{N;p}"), "1 2 3 4 5 6 10 11 ");
         assert_eq!(left("4,~4p"), "4 5 6 7 8 ");
+    }
+
+    #[test]
+    fn t_flag_resets_on_every_read_but_not_on_d() {
+        // GNU sed 4.9.
+        let run = |s: &str| run_sed(s, "a\nb\nc\n").replace('\n', " ");
+        assert_eq!(run("s/a/X/;n;t;s/^/no/"), "X nob c ");
+        assert_eq!(run("s/a/X/;N;tx;s/^/no/;:x"), "noX b c ");
+        assert_eq!(run("s/a/X/;n;T;s/^/yes/"), "X b c ");
+        assert_eq!(run("s/a/X/;$!n;tz;s/$/-/;:z"), "X b- c- ");
+        assert_eq!(run("1{N;s/a/X/;P;D};tY;s/^/no/;:Y"), "X b noc ");
     }
 
     #[test]
