@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use regex::bytes::{Captures, Regex, RegexBuilder};
 
-use crate::bre::{parse_control, parse_escape_value, translate_pattern_mode};
+use crate::bre::{parse_control, parse_escape_value, translate_pattern_full};
 use crate::cli::Options;
 use crate::command::{Address, AddressRange, Command, SedCommand};
 use crate::error::{Error, Result};
@@ -142,9 +142,17 @@ enum Flow {
 // Engine
 // ---------------------------------------------------------------------------
 
+/// A compiled regex.
+struct SedRegex {
+    re: Regex,
+    /// An empty match can't fall inside a UTF-8 character (GNU, for some
+    /// patterns): see `bre::Translated::char_steps`.
+    char_steps: bool,
+}
+
 pub struct Engine {
     commands: Vec<CompiledSedCommand>,
-    regexes: Vec<Regex>,
+    regexes: Vec<SedRegex>,
     /// Files named by `w`, `W` and `s///w`, opened (and truncated) once per
     /// run before any input is read, as POSIX requires.
     wfiles: Vec<String>,
@@ -690,7 +698,7 @@ impl Engine {
     }
 
     /// Resolve a regex reference, recording it as the last regex used.
-    fn regex(&self, r: RegexRef, state: &mut State) -> Result<&Regex> {
+    fn regex(&self, r: RegexRef, state: &mut State) -> Result<&SedRegex> {
         let index = match r {
             Some(i) => i,
             None => state
@@ -714,7 +722,8 @@ impl Engine {
             CompiledCommand::Substitute(sub) => {
                 let regex = self.regex(sub.pattern, state)?;
                 if let Some(result) = apply_substitution(
-                    regex,
+                    &regex.re,
+                    regex.char_steps,
                     &state.pattern_space,
                     &sub.replacement,
                     sub.global,
@@ -1039,6 +1048,9 @@ impl Engine {
                             let one_line = match end {
                                 CompiledAddress::Line(n) => *n <= line,
                                 CompiledAddress::Following(0) => true,
+                                // A `$` end on the last line: nothing more to
+                                // wait for, so `c` prints its text (GNU).
+                                CompiledAddress::Last => input.is_last()?,
                                 // `addr1,~N` ends at the *next* multiple of N,
                                 // even if addr1 is one (GNU: `4,~4` is 4-8).
                                 CompiledAddress::MultipleOf(n) => *n == 0,
@@ -1084,7 +1096,7 @@ impl Engine {
             CompiledAddress::Last => input.is_last()?,
             CompiledAddress::Regex(r) => {
                 let re = self.regex(*r, state)?;
-                re.is_match(&state.pattern_space)
+                re.re.is_match(&state.pattern_space)
             }
             CompiledAddress::Step { first, step } => {
                 if *step == 0 {
@@ -1499,8 +1511,34 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
 
 /// Apply a sed-style substitution. Returns the new pattern space, or
 /// `None` if nothing was replaced.
+/// Whether `pos` falls inside a valid multibyte UTF-8 character of `text`
+/// (after its first byte).
+fn inside_utf8_char(text: &[u8], pos: usize) -> bool {
+    // Look back up to three continuation bytes for a lead byte whose
+    // character, if valid, spans `pos`.
+    for back in 1..=3 {
+        let Some(start) = pos.checked_sub(back) else {
+            return false;
+        };
+        let b = text[start];
+        if b & 0xC0 != 0x80 {
+            let chunk = &text[start..(start + 4).min(text.len())];
+            let valid = match std::str::from_utf8(chunk) {
+                Ok(s) => s,
+                Err(e) => std::str::from_utf8(&chunk[..e.valid_up_to()]).unwrap_or_default(),
+            };
+            return valid
+                .chars()
+                .next()
+                .is_some_and(|c| start + c.len_utf8() > pos);
+        }
+    }
+    false
+}
+
 fn apply_substitution(
     regex: &Regex,
+    char_steps: bool,
     text: &[u8],
     replacement: &[ReplacePart],
     global: bool,
@@ -1517,6 +1555,9 @@ fn apply_substitution(
     for captures in regex.captures_iter(text) {
         let whole = captures.get(0).expect("group 0 always participates");
         if whole.is_empty() && prev_nonempty_end == Some(whole.start()) {
+            continue;
+        }
+        if whole.is_empty() && char_steps && inside_utf8_char(text, whole.start()) {
             continue;
         }
         if !whole.is_empty() {
@@ -1694,7 +1735,7 @@ struct Compiler {
     null_data: bool,
     commands: Vec<Unresolved>,
     labels: HashMap<String, usize>,
-    regexes: Vec<Regex>,
+    regexes: Vec<SedRegex>,
     wfiles: Vec<String>,
 }
 
@@ -1781,9 +1822,9 @@ impl Compiler {
             }
             return Ok(None);
         }
-        let translated = translate_pattern_mode(pattern, self.extended, multiline, self.null_data)
+        let translated = translate_pattern_full(pattern, self.extended, multiline, self.null_data)
             .map_err(Error::Parse)?;
-        let re = RegexBuilder::new(&translated)
+        let re = RegexBuilder::new(&translated.regex)
             .case_insensitive(case_insensitive)
             // With -z, GNU's `M` anchors `^`/`$` at NULs, not newlines (and
             // `.` and `[^...]` stop at both: see translate_pattern_mode).
@@ -1794,7 +1835,10 @@ impl Compiler {
             // (`M`) mode, where each line is matched on its own (GNU).
             .dot_matches_new_line(!multiline)
             .build()?;
-        self.regexes.push(re);
+        self.regexes.push(SedRegex {
+            re,
+            char_steps: translated.char_steps || case_insensitive,
+        });
         Ok(Some(self.regexes.len() - 1))
     }
 
@@ -1865,7 +1909,7 @@ impl Compiler {
                     self.compile_regex(&sub.pattern, sub.case_insensitive, sub.multiline)?;
                 let replacement = compile_replacement(&sub.replacement);
                 if let Some(index) = pattern {
-                    let groups = self.regexes[index].captures_len();
+                    let groups = self.regexes[index].re.captures_len();
                     for part in &replacement {
                         if let ReplacePart::Group(n) = part {
                             if *n >= groups {
@@ -1950,6 +1994,15 @@ mod tests {
 
     fn run_sed(script: &str, input: &str) -> String {
         run_sed_opts(script, input, false)
+    }
+
+    fn run_sed_bytes(script: &str, input: &[u8]) -> Vec<u8> {
+        let engine = Engine::new(command::parse(script).unwrap(), &Options::default()).unwrap();
+        let mut output = Vec::new();
+        engine
+            .process_stream(io::BufReader::new(io::Cursor::new(input)), &mut output)
+            .unwrap();
+        output
     }
 
     fn run_sed_opts(script: &str, input: &str, quiet: bool) -> String {
@@ -3106,6 +3159,41 @@ mod tests {
         // Unchanged: an exact start, and an end before the start.
         assert_eq!(run_sed_opts("5,3p", &seq(7), true), "5\n");
         assert_eq!(run_sed_opts("2,3p", &seq(7), true), "2\n3\n");
+    }
+
+    #[test]
+    fn change_on_a_range_ending_at_last_line() {
+        // GNU sed 4.9: the range starts on the last line, so it also ends.
+        assert_eq!(run_sed("/x/,$c C", "x\n"), "C\n");
+        assert_eq!(run_sed("2,$c C", "a\nx\n"), "a\nC\n");
+        assert_eq!(run_sed("1,$c C", "a\nb\n"), "C\n");
+        // A range still open at the end prints nothing.
+        assert_eq!(run_sed("1,5c C", "a\nb\n"), "");
+        assert_eq!(run_sed("2,/b/c C", "a\nb\n"), "a\n");
+    }
+
+    #[test]
+    fn empty_matches_step_by_character_like_gnu() {
+        // glibc steps by character for `I`, word anchors, `\s` and
+        // non-simple brackets, and by byte otherwise (GNU sed 4.9).
+        assert_eq!(run_sed("s/x*/-/gI", "é\n"), "-é-\n");
+        assert_eq!(run_sed("s/[[:space:]]*/-/g", "éa\n"), "-é-a-\n");
+        assert_eq!(run_sed("s/x*/-/2I", "é\n"), "é-\n");
+        assert_eq!(run_sed("s/[a-c]*/-/g", "é\n"), "-é-\n");
+        assert_eq!(run_sed(r"s/x*\b/-/g", "é\n"), "-é-\n");
+        assert_eq!(
+            run_sed_bytes("s/x*/-/g", "é\n".as_bytes()),
+            b"-\xc3-\xa9-\n".to_vec()
+        );
+        assert_eq!(
+            run_sed_bytes(r"s/[a-c]\{0\}x*/-/g", "é\n".as_bytes()),
+            b"-\xc3-\xa9-\n".to_vec()
+        );
+        // An invalid byte is its own character.
+        assert_eq!(
+            run_sed_bytes("s/x*/-/gI", b"\xff\xc3\xa9\n"),
+            b"-\xff-\xc3\xa9-\n".to_vec()
+        );
     }
 
     #[test]

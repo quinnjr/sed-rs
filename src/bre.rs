@@ -180,12 +180,39 @@ fn interval_error(chars: &[char], i: usize, bre: bool) -> String {
 /// to). With `null_data` (-z) as well, neither matches a NUL, the line
 /// separator there. An error is a pattern GNU rejects that the regex crate
 /// would accept.
+#[cfg(test)]
 pub(crate) fn translate_pattern_mode(
     pattern: &str,
     extended: bool,
     multiline: bool,
     null_data: bool,
 ) -> Result<String, String> {
+    translate_pattern_full(pattern, extended, multiline, null_data).map(|t| t.regex)
+}
+
+/// A translated pattern.
+pub(crate) struct Translated {
+    /// The Rust regex.
+    pub regex: String,
+    /// Whether GNU sed (glibc) matches the pattern a character at a time
+    /// rather than a byte at a time, so that an empty match can't fall
+    /// inside a multibyte character. glibc's `optimize_utf8` runs a
+    /// pattern byte-wise when it holds only ASCII-safe pieces: literals,
+    /// line and buffer anchors, `.`, and bracket expressions of single
+    /// ASCII characters. Word anchors, `\w \W \s \S` and other bracket
+    /// expressions (negated, ranges, classes, non-ASCII members) force
+    /// character steps, unless repeated `{0}` (glibc drops those). `I`
+    /// forces them too; the caller adds that.
+    pub char_steps: bool,
+}
+
+/// [`translate_pattern_mode`], also reporting [`Translated::char_steps`].
+pub(crate) fn translate_pattern_full(
+    pattern: &str,
+    extended: bool,
+    multiline: bool,
+    null_data: bool,
+) -> Result<Translated, String> {
     const BAD_REPEAT: &str = "Invalid preceding regular expression";
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 8);
@@ -196,12 +223,17 @@ pub(crate) fn translate_pattern_mode(
     // The last piece, and where in `out` its atom starts.
     let mut piece = Piece::None;
     let mut atom_start = 0;
-    // Where in `out` each open group starts.
-    let mut groups: Vec<usize> = Vec::new();
+    // Where in `out` each open group starts, and `char_steps` before it.
+    let mut groups: Vec<(usize, bool)> = Vec::new();
+    // See Translated::char_steps; and its value before the last atom, to
+    // undo it when that atom is repeated zero times.
+    let mut char_steps = false;
+    let mut steps_before_atom = false;
 
     while i < chars.len() {
         let c = chars[i];
         let item_start = out.len();
+        let steps_before_item = char_steps;
         // What this item is; `None` for an anchor or other non-atom.
         let mut next_piece = Piece::Atom;
         match c {
@@ -223,7 +255,7 @@ pub(crate) fn translate_pattern_mode(
                     },
                     '(' if !extended => {
                         out.push('(');
-                        groups.push(item_start);
+                        groups.push((item_start, char_steps));
                         at_subexpr_start = true;
                         piece = Piece::None;
                         continue;
@@ -236,8 +268,9 @@ pub(crate) fn translate_pattern_mode(
                     }
                     ')' if !extended => {
                         out.push(')');
-                        if let Some(start) = groups.pop() {
+                        if let Some((start, steps)) = groups.pop() {
                             atom_start = start;
+                            steps_before_atom = steps;
                             piece = Piece::Atom;
                             at_subexpr_start = false;
                             continue;
@@ -247,6 +280,9 @@ pub(crate) fn translate_pattern_mode(
                         Piece::Atom => match read_interval(&chars, i, true) {
                             Some((q, after)) => {
                                 i = after;
+                                if is_zero_interval(&q) {
+                                    char_steps = steps_before_atom;
+                                }
                                 push_quantifier(&mut out, &q, atom_start, piece);
                                 next_piece = Piece::Quantified;
                             }
@@ -270,13 +306,18 @@ pub(crate) fn translate_pattern_mode(
                         if matches!(next, 'b' | 'B') {
                             next_piece = Piece::None;
                         }
+                        if matches!(next, 'w' | 'W' | 's' | 'S' | 'b' | 'B') {
+                            char_steps = true;
+                        }
                     }
                     '<' => {
                         out.push_str("\\b{start}");
+                        char_steps = true;
                         next_piece = Piece::None;
                     }
                     '>' => {
                         out.push_str("\\b{end}");
+                        char_steps = true;
                         next_piece = Piece::None;
                     }
                     '`' => {
@@ -308,7 +349,11 @@ pub(crate) fn translate_pattern_mode(
                 i += 1;
             }
             '[' => {
+                let start = i;
                 translate_bracket(&chars, &mut i, &mut out, multiline, null_data)?;
+                if !is_simple_bracket(&chars[start..i]) {
+                    char_steps = true;
+                }
             }
             '(' | ')' | '{' | '}' | '+' | '?' | '|' if !extended => {
                 // Literal in BRE
@@ -354,7 +399,7 @@ pub(crate) fn translate_pattern_mode(
             '(' if extended => {
                 out.push('(');
                 i += 1;
-                groups.push(item_start);
+                groups.push((item_start, char_steps));
                 at_subexpr_start = true;
                 piece = Piece::None;
                 continue;
@@ -369,8 +414,9 @@ pub(crate) fn translate_pattern_mode(
             ')' if extended => {
                 out.push(')');
                 i += 1;
-                if let Some(start) = groups.pop() {
+                if let Some((start, steps)) = groups.pop() {
                     atom_start = start;
+                    steps_before_atom = steps;
                     piece = Piece::Atom;
                     at_subexpr_start = false;
                     continue;
@@ -390,6 +436,9 @@ pub(crate) fn translate_pattern_mode(
             '{' if extended => match read_interval(&chars, i + 1, false) {
                 Some((q, after)) => {
                     i = after;
+                    if is_zero_interval(&q) {
+                        char_steps = steps_before_atom;
+                    }
                     push_quantifier(&mut out, &q, atom_start, piece);
                     next_piece = Piece::Quantified;
                 }
@@ -417,11 +466,44 @@ pub(crate) fn translate_pattern_mode(
         }
         if next_piece == Piece::Atom {
             atom_start = item_start;
+            steps_before_atom = steps_before_item;
         }
         piece = next_piece;
         at_subexpr_start = false;
     }
-    Ok(out)
+    Ok(Translated {
+        regex: out,
+        char_steps,
+    })
+}
+
+/// Whether an interval quantifier repeats exactly zero times.
+fn is_zero_interval(q: &str) -> bool {
+    q == "{0}" || q == "{0,0}"
+}
+
+/// Whether a bracket expression (`[` to `]` inclusive) is one glibc keeps
+/// byte-wise in UTF-8: not negated, and only single ASCII characters (no
+/// ranges, no `[:class:]`); see [`Translated::char_steps`].
+fn is_simple_bracket(bracket: &[char]) -> bool {
+    let inner = &bracket[1..bracket.len().saturating_sub(1)];
+    if inner.first() == Some(&'^') || inner.iter().any(|c| !c.is_ascii()) {
+        return false;
+    }
+    if inner.windows(2).any(|w| w == ['[', ':']) {
+        return false;
+    }
+    // A `-` between two members is a range (a leading `]` is a member).
+    let body = if inner.first() == Some(&']') {
+        &inner[1..]
+    } else {
+        inner
+    };
+    !body
+        .iter()
+        .enumerate()
+        .any(|(k, &c)| c == '-' && k > 0 && k + 1 < body.len())
+        && !(inner.first() == Some(&']') && body.first() == Some(&'-') && body.len() > 1)
 }
 
 /// Translate a bracket expression starting at `chars[*i] == '['`, leaving
