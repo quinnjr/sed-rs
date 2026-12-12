@@ -188,7 +188,8 @@ struct State {
 #[derive(Clone, Copy, PartialEq)]
 enum RangeState {
     Inactive,
-    /// In range. `end_line` is the last line for `addr1,+N`.
+    /// In range. `end_line` is the last line for `addr1,+N` and
+    /// `addr1,~N`.
     Active {
         end_line: Option<usize>,
     },
@@ -1009,9 +1010,6 @@ impl Engine {
                             (CompiledAddress::Line(n), _) => {
                                 (state.line_number >= *n, state.line_number <= *n)
                             }
-                            (CompiledAddress::MultipleOf(n), _) => {
-                                (*n == 0 || state.line_number % n == 0, true)
-                            }
                             (e, _) => (self.addr_matches_line(e, state, input)?, true),
                         };
                         if ends {
@@ -1061,6 +1059,12 @@ impl Engine {
                             } else {
                                 let end_line = match end {
                                     CompiledAddress::Following(n) => Some(line.saturating_add(*n)),
+                                    // The next multiple of N after this line, so
+                                    // a multiple skipped by `n`/`N` still ends
+                                    // the range (GNU).
+                                    CompiledAddress::MultipleOf(n) => {
+                                        Some((line / n).saturating_add(1).saturating_mul(*n))
+                                    }
                                     _ => None,
                                 };
                                 state.range[cmd_index] = RangeState::Active { end_line };
@@ -3159,6 +3163,21 @@ mod tests {
         // Unchanged: an exact start, and an end before the start.
         assert_eq!(run_sed_opts("5,3p", &seq(7), true), "5\n");
         assert_eq!(run_sed_opts("2,3p", &seq(7), true), "2\n3\n");
+    }
+
+    #[test]
+    fn multiple_of_range_end_skipped_by_n_still_ends_it() {
+        let seq = (1..=12).map(|i| format!("{i}\n")).collect::<String>();
+        let left = |script: &str| run_sed_opts(script, &seq, true).replace('\n', " ");
+        // GNU sed 4.9.
+        assert_eq!(left("/1/,~2p;n"), "1 3 11 ");
+        assert_eq!(left("1,~4p;n"), "1 3 5 ");
+        assert_eq!(left("2,~4p;n"), "3 5 ");
+        assert_eq!(left("4,~4p;n"), "5 7 9 ");
+        assert_eq!(left("3,~2p;N;N"), "4 7 ");
+        assert_eq!(left("0~3,~2p;n"), "3 5 9 11 ");
+        assert_eq!(left("/1/,~4{N;p}"), "1 2 3 4 5 6 10 11 ");
+        assert_eq!(left("4,~4p"), "4 5 6 7 8 ");
     }
 
     #[test]
