@@ -928,7 +928,8 @@ impl Parser {
         self.skip_spaces();
         let mut label = String::new();
         while let Some(c) = self.peek() {
-            if c.is_whitespace() || c == ';' || c == '}' {
+            // A `#` starts a comment, as in GNU (`bx#c`, `:x#c`).
+            if c.is_whitespace() || matches!(c, ';' | '}' | '#') {
                 break;
             }
             label.push(c);
@@ -1502,6 +1503,14 @@ mod tests {
         let cmds = parse("1i\np").unwrap();
         assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
         assert!(matches!(cmds[1].command, Command::Print));
+        // A label ends at a comment.
+        let cmds = parse("bx#c\np;:x#d").unwrap();
+        assert!(matches!(&cmds[0].command, Command::Branch(Some(l)) if l == "x"));
+        assert!(matches!(&cmds[2].command, Command::Label(l) if l == "x"));
+        assert!(matches!(
+            &parse("b#c").unwrap()[0].command,
+            Command::Branch(None)
+        ));
         // Only the first `^` in a bracket negates: `[^^]` and `[^^]]`.
         assert!(parse("s/[^^]/X/").is_ok());
         assert!(parse("/[^^]/d").is_ok());
