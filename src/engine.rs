@@ -1447,6 +1447,8 @@ fn compile_replacement(replacement: &str) -> Vec<ReplacePart> {
             'v' => lit.push(0x0B),
             'c' => match parse_control(&chars, &mut i) {
                 Some(v) => push_value_bytes(&mut lit, v),
+                // A `\c` ending the replacement is a backslash (GNU).
+                None if i >= chars.len() => lit.push(b'\\'),
                 None => lit.push(b'c'),
             },
             'x' | 'o' | 'd' => match parse_escape_value(next, &chars, &mut i) {
@@ -3020,8 +3022,15 @@ mod tests {
 
     #[test]
     fn interval_with_nothing_to_repeat_is_rejected() {
-        assert!(matches!(script_err(r"s/\{1,2\}/X/"), Error::Regex(_)));
-        assert!(matches!(script_err(r"s/^\{1,2\}/X/"), Error::Regex(_)));
+        for script in [r"s/\{1,2\}/X/", r"s/^\{1,2\}/X/"] {
+            let msg = script_err(script).to_string();
+            assert!(
+                msg.contains("Invalid preceding regular expression"),
+                "{msg}"
+            );
+        }
+        // A `\c` ending a replacement is a backslash (GNU).
+        assert_eq!(run_sed(r"s/x/a\c/", "x\n"), "a\\\n");
         assert_eq!(run_sed(r"s/a\{1,2\}/X/", "aab\n"), "Xb\n");
     }
 

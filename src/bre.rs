@@ -158,6 +158,22 @@ fn read_interval(chars: &[char], i: usize, bre: bool) -> Option<(String, usize)>
     Some((q, j + if bre { 2 } else { 1 }))
 }
 
+/// GNU's error for a malformed interval whose bounds start at `chars[i]`:
+/// "Invalid content" if it is closed somewhere, else "Unmatched".
+fn interval_error(chars: &[char], i: usize, bre: bool) -> String {
+    let rest = &chars[i.min(chars.len())..];
+    let closed = if bre {
+        rest.windows(2).any(|w| w == ['\\', '}'])
+    } else {
+        rest.contains(&'}')
+    };
+    if closed {
+        "Invalid content of \\{\\}".into()
+    } else {
+        "Unmatched \\{".into()
+    }
+}
+
 /// [`translate_pattern`], for the `M` (multi-line) mode when `multiline`
 /// is set: there, as in GNU sed, a negated bracket expression doesn't
 /// match a newline (and `.` doesn't either, which the regex builder sees
@@ -202,6 +218,7 @@ pub(crate) fn translate_pattern_mode(
                     },
                     'c' => match parse_control(&chars, &mut i) {
                         Some(v) => push_value(&mut out, v),
+                        None if i >= chars.len() => return Err("Trailing backslash".into()),
                         None => out.push('c'),
                     },
                     '(' if !extended => {
@@ -233,14 +250,11 @@ pub(crate) fn translate_pattern_mode(
                                 push_quantifier(&mut out, &q, atom_start, piece);
                                 next_piece = Piece::Quantified;
                             }
-                            // Malformed: left open for the regex compiler
-                            // to reject.
-                            None => out.push('{'),
+                            None => return Err(interval_error(&chars, i, true)),
                         },
-                        Piece::Quantified => return Err(BAD_REPEAT.into()),
-                        // GNU rejects an interval with nothing to repeat;
-                        // a bare `{` makes the regex crate do the same.
-                        Piece::None => out.push('{'),
+                        // GNU rejects an interval with nothing to repeat, or
+                        // on top of another repetition.
+                        Piece::Quantified | Piece::None => return Err(BAD_REPEAT.into()),
                     },
                     '+' | '?' if !extended => {
                         if piece == Piece::None {
@@ -362,21 +376,24 @@ pub(crate) fn translate_pattern_mode(
                     continue;
                 }
             }
-            '*' | '+' | '?' if extended && piece != Piece::None => {
+            // In ERE a repetition operator always needs something to repeat
+            // (GNU: "Invalid preceding regular expression", also after an
+            // anchor, `(` or `|`), and `{` always starts an interval.
+            '*' | '+' | '?' | '{' if extended && piece == Piece::None => {
+                return Err(BAD_REPEAT.into());
+            }
+            '*' | '+' | '?' if extended => {
                 i += 1;
                 push_quantifier(&mut out, &c.to_string(), atom_start, piece);
                 next_piece = Piece::Quantified;
             }
-            '{' if extended && piece != Piece::None => match read_interval(&chars, i + 1, false) {
+            '{' if extended => match read_interval(&chars, i + 1, false) {
                 Some((q, after)) => {
                     i = after;
                     push_quantifier(&mut out, &q, atom_start, piece);
                     next_piece = Piece::Quantified;
                 }
-                None => {
-                    out.push('{');
-                    i += 1;
-                }
+                None => return Err(interval_error(&chars, i + 1, false)),
             },
             // -z with M: `.` matches neither line separator (NUL, and the
             // newline GNU still excludes).
@@ -396,11 +413,6 @@ pub(crate) fn translate_pattern_mode(
             _ => {
                 out.push(c);
                 i += 1;
-                // An ERE quantifier with nothing to repeat is passed on
-                // for the regex compiler to judge.
-                if extended && matches!(c, '*' | '+' | '?' | '{') {
-                    next_piece = Piece::None;
-                }
             }
         }
         if next_piece == Piece::Atom {
@@ -874,11 +886,30 @@ mod tests {
     #[test]
     fn bre_repetition_without_an_atom_is_literal() {
         assert_eq!(translate_pattern(r"\+a", false), r"\+a");
-        // ...but an interval with nothing to repeat is an error (GNU).
-        assert_eq!(translate_pattern(r"\{1\}", false), r"{1\}");
         assert_eq!(translate_pattern(r"a\{1,\}", false), "a{1,}");
-        // Unterminated: left open so the regex compiler reports it.
-        assert_eq!(translate_pattern(r"a\{1", false), "a{1");
+    }
+
+    #[test]
+    fn interval_and_repetition_errors_match_gnu() {
+        let err = |p: &str, ere: bool| translate_pattern_mode(p, ere, false, false).unwrap_err();
+        // Nothing to repeat (GNU sed 4.9 messages).
+        for p in [r"\{1\}", r"^\{1\}"] {
+            assert_eq!(err(p, false), "Invalid preceding regular expression", "{p}");
+        }
+        for p in [
+            "^*", "*a", "a|*b", "(*a)", "^+", "$*", "^?a", r"x\<*", r"\b+", "{", "^{1}",
+        ] {
+            assert_eq!(err(p, true), "Invalid preceding regular expression", "{p}");
+        }
+        // Malformed intervals.
+        assert_eq!(err(r"a\{1", false), r"Unmatched \{");
+        assert_eq!(err("a{", true), r"Unmatched \{");
+        assert_eq!(err("a{x", true), r"Unmatched \{");
+        assert_eq!(err("a{1,x}", true), r"Invalid content of \{\}");
+        // A trailing `\c` has nothing to control.
+        assert_eq!(err(r"a\c", false), "Trailing backslash");
+        // BRE keeps a leading `*` literal.
+        assert_eq!(translate_pattern(r"^*a\(*b\)", false), r"^\*a(\*b)");
     }
 
     #[test]
