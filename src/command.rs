@@ -591,6 +591,8 @@ impl Parser {
         // True directly after `[` and after a leading `^`: a `]` there is a
         // member of the class, not its end.
         let mut at_class_start = false;
+        // True directly after `[` only: just one `^` there negates.
+        let mut negation_allowed = false;
         loop {
             match self.advance() {
                 None | Some('\n') => return err(unterminated),
@@ -611,7 +613,9 @@ impl Parser {
                 Some('[') if !in_class => {
                     in_class = true;
                     at_class_start = true;
+                    negation_allowed = true;
                     s.push('[');
+                    continue;
                 }
                 Some('[') if in_class && matches!(self.peek(), Some(':' | '.' | '=')) => {
                     // POSIX class, collating symbol or equivalence class: one
@@ -641,8 +645,9 @@ impl Parser {
                     in_class = false;
                     s.push(']');
                 }
-                Some('^') if in_class && at_class_start => {
-                    // Negation: leaves the class "at start" for a following `]`.
+                Some('^') if in_class && negation_allowed => {
+                    // Negation: leaves the class "at start" for a following
+                    // `]`. A second `^` (`[^^]`) is a member.
                     s.push('^');
                 }
                 Some(c) => {
@@ -652,6 +657,7 @@ impl Parser {
                     s.push(c);
                 }
             }
+            negation_allowed = false;
         }
     }
 
@@ -1496,6 +1502,10 @@ mod tests {
         let cmds = parse("1i\np").unwrap();
         assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
         assert!(matches!(cmds[1].command, Command::Print));
+        // Only the first `^` in a bracket negates: `[^^]` and `[^^]]`.
+        assert!(parse("s/[^^]/X/").is_ok());
+        assert!(parse("/[^^]/d").is_ok());
+        assert!(parse("s/[^]^]/X/").is_ok());
         // Blanks may come before address flags (GNU).
         let cmds = parse("/a/ I p").unwrap();
         assert!(matches!(
