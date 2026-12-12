@@ -60,6 +60,9 @@ pub struct SubstituteCmd {
     /// `e` flag (GNU extension): run the result as a shell command and
     /// replace the pattern space with its output.
     pub execute: bool,
+    /// `p` came before `e` (`s///pe`): GNU prints the pattern space before
+    /// running it, rather than the command's output.
+    pub print_before_execute: bool,
     pub write_file: Option<String>,
 }
 
@@ -591,8 +594,9 @@ impl Parser {
                 Some(c) if c == delim && !in_class => return Ok(s),
                 Some('\\') if !in_class => match self.advance() {
                     None => return err(unterminated),
-                    Some('n' | '\n') => s.push('\n'),
+                    // An escaped delimiter is literal, even `n` (GNU).
                     Some(c) if c == delim => s.push(c),
+                    Some('n' | '\n') => s.push('\n'),
                     Some(c) => {
                         s.push('\\');
                         s.push(c);
@@ -751,6 +755,7 @@ impl Parser {
         let mut case_insensitive = false;
         let mut multiline = false;
         let mut execute = false;
+        let mut print_before_execute = false;
         let mut write_file = None;
 
         loop {
@@ -766,6 +771,7 @@ impl Parser {
                         return err("multiple `p' options to `s' command");
                     }
                     print = true;
+                    print_before_execute = !execute;
                 }
                 Some('i' | 'I') => case_insensitive = true,
                 Some('m' | 'M') => multiline = true,
@@ -807,6 +813,7 @@ impl Parser {
             case_insensitive,
             multiline,
             execute,
+            print_before_execute: print && print_before_execute && execute,
             write_file,
         }))
     }

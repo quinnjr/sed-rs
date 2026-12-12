@@ -72,6 +72,7 @@ struct CompiledSubstitute {
     print: bool,
     nth: Option<usize>,
     execute: bool,
+    print_before_execute: bool,
     write_file: Option<usize>,
 }
 
@@ -732,6 +733,9 @@ impl Engine {
                 ) {
                     state.pattern_space = result;
                     state.last_sub_success = true;
+                    if sub.print_before_execute {
+                        out.pattern(&state.pattern_space, state.chomped)?;
+                    }
                     if sub.execute {
                         let output = run_shell(&state.pattern_space)?;
                         state.pattern_space = output;
@@ -740,7 +744,7 @@ impl Engine {
                             state.pattern_space.pop();
                         }
                     }
-                    if sub.print {
+                    if sub.print && !sub.print_before_execute {
                         out.pattern(&state.pattern_space, state.chomped)?;
                     }
                     if let Some(w) = sub.write_file {
@@ -1603,6 +1607,35 @@ struct CaseState {
     once: Option<CaseOp>,
 }
 
+/// The one-character (simple) case mapping, as towupper/towlower give it:
+/// the full mapping if it is one character; otherwise the few characters
+/// with a different simple mapping (`İ` lowercases to `i`, Greek letters
+/// with iota subscript uppercase to their titlecase forms); otherwise none,
+/// so `ß` stays `ß` rather than becoming `SS`.
+fn simple_case(c: char, upper: bool) -> char {
+    let mut full = if upper {
+        either(c.to_uppercase())
+    } else {
+        either(c.to_lowercase())
+    };
+    let first = full.next().unwrap_or(c);
+    if full.next().is_none() {
+        return first;
+    }
+    let cp = c as u32;
+    let mapped = match (upper, cp) {
+        (false, 0x130) => 0x69,
+        (true, 0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => cp + 8,
+        (true, 0x1FB3 | 0x1FC3 | 0x1FF3) => cp + 9,
+        _ => cp,
+    };
+    char::from_u32(mapped).unwrap_or(c)
+}
+
+fn either(it: impl Iterator<Item = char>) -> std::vec::IntoIter<char> {
+    it.collect::<Vec<_>>().into_iter()
+}
+
 impl CaseState {
     fn push(&mut self, out: &mut Vec<u8>, bytes: &[u8]) {
         if self.mode.is_none() && self.once.is_none() {
@@ -1614,15 +1647,16 @@ impl CaseState {
                 let op = self.once.take().or(self.mode);
                 let mut buf = [0u8; 4];
                 match op {
+                    // GNU maps one character to one (towupper/towlower):
+                    // a character whose case mapping is longer, like `ß`
+                    // to `SS`, stays as it is.
                     Some(CaseOp::Upper | CaseOp::UpperNext) => {
-                        for u in c.to_uppercase() {
-                            out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
-                        }
+                        let u = simple_case(c, true);
+                        out.extend_from_slice(u.encode_utf8(&mut buf).as_bytes());
                     }
                     Some(CaseOp::Lower | CaseOp::LowerNext) => {
-                        for l in c.to_lowercase() {
-                            out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
-                        }
+                        let l = simple_case(c, false);
+                        out.extend_from_slice(l.encode_utf8(&mut buf).as_bytes());
                     }
                     _ => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
                 }
@@ -1932,6 +1966,7 @@ impl Compiler {
                     print: sub.print,
                     nth: sub.nth,
                     execute: sub.execute,
+                    print_before_execute: sub.print_before_execute,
                     write_file,
                 })
             }
@@ -3178,6 +3213,23 @@ mod tests {
         assert_eq!(left("0~3,~2p;n"), "3 5 9 11 ");
         assert_eq!(left("/1/,~4{N;p}"), "1 2 3 4 5 6 10 11 ");
         assert_eq!(left("4,~4p"), "4 5 6 7 8 ");
+    }
+
+    #[test]
+    fn round_ten_review_fixes() {
+        // Case conversion maps one character to one (GNU sed 4.9).
+        assert_eq!(
+            run_sed(r"s/.*/\U&/", "aßé\n"),
+            "aßÉ\n".replacen('a', "A", 1)
+        );
+        assert_eq!(run_sed(r"s/.*/\L&/", "AİÉ\n"), "aié\n");
+        assert_eq!(run_sed(r"s/.*/\u&/", "ßa\n"), "ßa\n");
+        // An escaped `n` delimiter is a literal `n`.
+        assert_eq!(run_sed(r"N;sn\nnXng", "a\nb\n"), "a\nb\n");
+        assert_eq!(run_sed_opts(r"\n\nnp", "anb\nc\n", true), "anb\n");
+        // `pe` prints before running the command; `ep` after.
+        assert_eq!(run_sed_opts("s/.*/echo q/pe", "a\n", true), "echo q\n");
+        assert_eq!(run_sed_opts("s/.*/echo q/ep", "a\n", true), "q\n");
     }
 
     #[test]
