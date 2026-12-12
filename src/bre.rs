@@ -519,8 +519,9 @@ fn is_simple_bracket(bracket: &[char]) -> bool {
 /// * Backslash is an ordinary member, except that GNU decodes `\n`, `\t`,
 ///   `\r`, `\f`, `\v`, `\a`, `\cX`, `\dNNN`, `\oNNN` and `\xHH` there too.
 ///
-/// A list holding raw bytes above 0x7F (from `\xHH` and friends) is
-/// wrapped in `(?-u:...)` so it matches bytes, as in GNU sed.
+/// In a UTF-8 locale GNU joins escaped bytes above 0x7F into characters
+/// (`[\xc3\xa9]` is `[é]`); a byte that forms no character, escaped or
+/// raw in the script, matches nothing, and is an error as a range endpoint.
 fn translate_bracket(
     chars: &[char],
     i: &mut usize,
@@ -528,13 +529,10 @@ fn translate_bracket(
     multiline: bool,
     null_data: bool,
 ) -> Result<(), String> {
-    // Members that are characters go in a Unicode class; raw bytes (from
-    // `\xHH` above 0x7F, or script bytes that aren't UTF-8) go in a separate
-    // byte class, since one class can't hold both.
+    // The class members, in Rust regex syntax. Bytes that aren't UTF-8
+    // never get here: GNU, in a UTF-8 locale, lets no bracket expression
+    // match them.
     let mut members = String::new();
-    let mut bytes = String::new();
-    // Whether the last member (or pending range dash) went to `bytes`.
-    let mut in_bytes = false;
     let mut prev_dash = false;
     let mut negated = false;
     *i += 1;
@@ -546,23 +544,8 @@ fn translate_bracket(
         members.push_str("\\]");
         *i += 1;
     }
-    // Add a member: `byte` is its raw byte, if it is one; `text` is how it
-    // is written in a Unicode class. A range end goes where its start went.
-    let add = |members: &mut String,
-               bytes: &mut String,
-               in_bytes: &mut bool,
-               prev_dash: bool,
-               byte: Option<u8>,
-               text: &str| {
-        let to_bytes = if prev_dash { *in_bytes } else { byte.is_some() };
-        match (to_bytes, byte) {
-            (true, Some(b)) => bytes.push_str(&format!("\\x{b:02X}")),
-            (true, None) => bytes.push_str(text),
-            (false, Some(b)) => members.push_str(&format!("\\x{{{b:X}}}")),
-            (false, None) => members.push_str(text),
-        }
-        *in_bytes = to_bytes;
-    };
+    // Add a member, written as in a Rust class.
+    let add = |members: &mut String, text: &str| members.push_str(text);
     let mut closed = false;
     while *i < chars.len() {
         let c = chars[*i];
@@ -584,32 +567,16 @@ fn translate_bracket(
                 return Err("Invalid collation character".into());
             }
             match (kind, name_chars.next(), name_chars.next()) {
+                // A non-UTF-8 script byte forms no character: nothing.
+                ('.' | '=', Some(single), None) if crate::raw::raw_byte(single).is_some() => {}
                 ('.' | '=', Some(single), None) => {
-                    let mut text = String::new();
-                    if crate::raw::raw_byte(single).is_none() {
-                        let mut buf = [0u8; 4];
-                        text = regex::escape(single.encode_utf8(&mut buf));
-                    }
-                    let byte = crate::raw::raw_byte(single);
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        byte,
-                        &text,
-                    );
+                    let mut buf = [0u8; 4];
+                    let text = regex::escape(single.encode_utf8(&mut buf));
+                    add(&mut members, &text);
                 }
                 _ => {
                     let text = format!("[{kind}{name}{kind}]");
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        &text,
-                    );
+                    add(&mut members, &text);
                 }
             }
             *i = (end + 2).min(chars.len());
@@ -624,14 +591,7 @@ fn translate_bracket(
                 Some(e @ ('n' | 't' | 'r' | 'f' | 'v' | 'a')) => {
                     *i += 1;
                     let text = format!("\\{e}");
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        &text,
-                    );
+                    add(&mut members, &text);
                     None
                 }
                 Some(e @ ('x' | 'o' | 'd')) => {
@@ -653,26 +613,12 @@ fn translate_bracket(
                 Some('\\') => {
                     // `\\` is one backslash (GNU: `[\\n]` is `\` and `n`).
                     *i += 1;
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        "\\\\",
-                    );
+                    add(&mut members, "\\\\");
                     None
                 }
                 _ => {
                     // A literal backslash; what follows is read normally.
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        "\\\\",
-                    );
+                    add(&mut members, "\\\\");
                     None
                 }
             };
@@ -693,27 +639,12 @@ fn translate_bracket(
                     if let Some(ch) = ch {
                         let mut buf = [0u8; 4];
                         let text = regex::escape(ch.encode_utf8(&mut buf));
-                        add(
-                            &mut members,
-                            &mut bytes,
-                            &mut in_bytes,
-                            prev_dash,
-                            None,
-                            &text,
-                        );
+                        add(&mut members, &text);
                     }
                 }
                 Some(Some(v)) => {
-                    let byte = u8::try_from(v).ok().filter(|b| *b >= 0x80);
                     let text = format!("\\x{{{v:X}}}");
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        byte,
-                        &text,
-                    );
+                    add(&mut members, &text);
                 }
                 None => {}
             }
@@ -722,40 +653,28 @@ fn translate_bracket(
             match c {
                 '[' | '&' | '~' => {
                     let text = format!("\\{c}");
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        None,
-                        &text,
-                    );
+                    add(&mut members, &text);
                 }
                 '-' if prev_dash => {
-                    add(&mut members, &mut bytes, &mut in_bytes, true, None, "\\-");
+                    add(&mut members, "\\-");
                 }
                 '-' => {
                     // A range operator (or a literal at either end): it goes
                     // with the member before it. First in the list it is a
                     // literal, so no range is pending.
-                    dash = !(members.is_empty() && bytes.is_empty());
-                    if in_bytes {
-                        bytes.push('-');
-                    } else {
-                        members.push('-');
+                    dash = !members.is_empty();
+                    members.push('-');
+                }
+                // A script byte that isn't UTF-8 forms no character: like an
+                // escaped one, it matches nothing, and can't end a range.
+                c if crate::raw::raw_byte(c).is_some() => {
+                    let range_start =
+                        chars.get(*i) == Some(&'-') && chars.get(*i + 1).is_some_and(|c| *c != ']');
+                    if prev_dash || range_start {
+                        return Err("Invalid collation character".into());
                     }
                 }
-                c => {
-                    let byte = crate::raw::raw_byte(c);
-                    add(
-                        &mut members,
-                        &mut bytes,
-                        &mut in_bytes,
-                        prev_dash,
-                        byte,
-                        &c.to_string(),
-                    );
-                }
+                c => add(&mut members, &c.to_string()),
             }
         }
         prev_dash = dash;
@@ -771,8 +690,8 @@ fn translate_bracket(
     }
     if negated {
         // A negated class matches one whole character not listed. Bytes that
-        // aren't UTF-8 never match it (as `.` doesn't), so raw-byte members
-        // change nothing. In multi-line mode it doesn't match a newline.
+        // aren't UTF-8 never match it (as `.` doesn't). In multi-line mode
+        // it doesn't match a newline.
         if multiline {
             members.push_str("\\n");
             if null_data {
@@ -784,15 +703,11 @@ fn translate_bracket(
         } else {
             out.push_str(&format!("[^{members}]"));
         }
-    } else if bytes.is_empty() && members.is_empty() {
+    } else if members.is_empty() {
         // Every member was dropped: matches nothing.
         out.push_str("[^\\x00-\\x{10FFFF}]");
-    } else if bytes.is_empty() {
-        out.push_str(&format!("[{members}]"));
-    } else if members.is_empty() {
-        out.push_str(&format!("(?-u:[{bytes}])"));
     } else {
-        out.push_str(&format!("(?:[{members}]|(?-u:[{bytes}]))"));
+        out.push_str(&format!("[{members}]"));
     }
     Ok(())
 }
@@ -1056,10 +971,16 @@ mod tests {
 
     #[test]
     fn raw_script_bytes() {
+        // Outside a bracket a raw byte matches itself; inside one it
+        // matches nothing, and can't be a range endpoint (GNU, UTF-8).
         let pattern = crate::raw::decode(b"a\xe9[\xe9]");
         assert_eq!(
             translate_pattern(&pattern, false),
-            r"a(?-u:\xE9)(?-u:[\xE9])"
+            r"a(?-u:\xE9)[^\x00-\x{10FFFF}]"
         );
+        let pattern = crate::raw::decode(b"[a\xe9]");
+        assert_eq!(translate_pattern(&pattern, false), "[a]");
+        let pattern = crate::raw::decode(b"[\xe9-\xff]");
+        assert!(translate_pattern_mode(&pattern, false, false, false).is_err());
     }
 }
