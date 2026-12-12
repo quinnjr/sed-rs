@@ -1170,7 +1170,12 @@ fn run_shell(command: &[u8]) -> Result<Vec<u8>> {
     {
         cmd.arg(String::from_utf8_lossy(command).into_owned());
     }
-    Ok(cmd.stderr(std::process::Stdio::inherit()).output()?.stdout)
+    // The command shares sed's stdin and stderr, as with GNU's popen.
+    Ok(cmd
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output()?
+        .stdout)
 }
 
 /// The backup file name for `-i SUFFIX`: the file name with `SUFFIX`

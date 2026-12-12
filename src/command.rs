@@ -506,6 +506,11 @@ impl Parser {
         let mut case_insensitive = false;
         let mut multiline = false;
         loop {
+            // GNU allows blanks before each flag (`/a/ I p`); no command is
+            // named `I` or `M`, so this reads nothing else.
+            while matches!(self.peek(), Some(' ' | '\t')) {
+                self.advance();
+            }
             match self.peek() {
                 Some('I') => case_insensitive = true,
                 Some('M') => multiline = true,
@@ -1491,6 +1496,22 @@ mod tests {
         let cmds = parse("1i\np").unwrap();
         assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
         assert!(matches!(cmds[1].command, Command::Print));
+        // Blanks may come before address flags (GNU).
+        let cmds = parse("/a/ I p").unwrap();
+        assert!(matches!(
+            &cmds[0].address,
+            AddressRange::Single {
+                addr: Address::Regex {
+                    case_insensitive: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(cmds[0].command, Command::Print));
+        assert!(parse("/A/ I,/B/\tI M p").is_ok());
+        // ...and `;` is no command (GNU: "unknown command").
+        assert!(parse("/a/;p").is_err());
         // A backslash ending an -e piece doesn't continue `s` or `y`.
         for (script, end) in [
             ("s/a/x\\\ny/\n", 6),

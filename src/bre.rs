@@ -533,7 +533,7 @@ fn translate_bracket(
     // never get here: GNU, in a UTF-8 locale, lets no bracket expression
     // match them.
     let mut members = String::new();
-    let mut prev_dash = false;
+    let mut ranges = Ranges::default();
     let mut negated = false;
     *i += 1;
     if chars.get(*i) == Some(&'^') {
@@ -541,15 +541,12 @@ fn translate_bracket(
         *i += 1;
     }
     if chars.get(*i) == Some(&']') {
-        members.push_str("\\]");
+        ranges.member(&mut members, ']', "\\]")?;
         *i += 1;
     }
-    // Add a member, written as in a Rust class.
-    let add = |members: &mut String, text: &str| members.push_str(text);
     let mut closed = false;
     while *i < chars.len() {
         let c = chars[*i];
-        let mut dash = false;
         if c == '[' && matches!(chars.get(*i + 1), Some(':' | '.' | '=')) {
             let kind = chars[*i + 1];
             let start = *i + 2;
@@ -566,20 +563,22 @@ fn translate_bracket(
             if terminated && kind != ':' && name.chars().count() != 1 {
                 return Err("Invalid collation character".into());
             }
+            *i = (end + 2).min(chars.len());
             match (kind, name_chars.next(), name_chars.next()) {
                 // A non-UTF-8 script byte forms no character: nothing.
-                ('.' | '=', Some(single), None) if crate::raw::raw_byte(single).is_some() => {}
-                ('.' | '=', Some(single), None) => {
-                    let mut buf = [0u8; 4];
-                    let text = regex::escape(single.encode_utf8(&mut buf));
-                    add(&mut members, &text);
+                ('.' | '=', Some(single), None) if crate::raw::raw_byte(single).is_some() => {
+                    ranges.dropped(chars, *i)?;
+                }
+                ('.', Some(single), None) => {
+                    ranges.member(&mut members, single, &class_escape(single))?;
+                }
+                ('=', Some(single), None) => {
+                    ranges.class(&mut members, &class_escape(single))?;
                 }
                 _ => {
-                    let text = format!("[{kind}{name}{kind}]");
-                    add(&mut members, &text);
+                    ranges.class(&mut members, &format!("[{kind}{name}{kind}]"))?;
                 }
             }
-            *i = (end + 2).min(chars.len());
         } else if c == ']' {
             *i += 1;
             closed = true;
@@ -590,8 +589,15 @@ fn translate_bracket(
             let value = match next {
                 Some(e @ ('n' | 't' | 'r' | 'f' | 'v' | 'a')) => {
                     *i += 1;
-                    let text = format!("\\{e}");
-                    add(&mut members, &text);
+                    let ch = match e {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        'f' => '\x0C',
+                        'v' => '\x0B',
+                        _ => '\x07',
+                    };
+                    ranges.member(&mut members, ch, &format!("\\{e}"))?;
                     None
                 }
                 Some(e @ ('x' | 'o' | 'd')) => {
@@ -613,12 +619,12 @@ fn translate_bracket(
                 Some('\\') => {
                     // `\\` is one backslash (GNU: `[\\n]` is `\` and `n`).
                     *i += 1;
-                    add(&mut members, "\\\\");
+                    ranges.member(&mut members, '\\', "\\\\")?;
                     None
                 }
                 _ => {
                     // A literal backslash; what follows is read normally.
-                    add(&mut members, "\\\\");
+                    ranges.member(&mut members, '\\', "\\\\")?;
                     None
                 }
             };
@@ -629,55 +635,38 @@ fn translate_bracket(
                 // A byte above 0x7F: in a UTF-8 locale GNU joins it with the
                 // escaped bytes after it into one character, and a byte
                 // that doesn't form one matches nothing.
-                Some(Some(v)) if v >= 0x80 => {
-                    let ch = escaped_utf8_char(v, chars, i);
-                    let range_start =
-                        chars.get(*i) == Some(&'-') && chars.get(*i + 1).is_some_and(|c| *c != ']');
-                    if ch.is_none() && (prev_dash || range_start) {
-                        return Err("Invalid collation character".into());
-                    }
-                    if let Some(ch) = ch {
-                        let mut buf = [0u8; 4];
-                        let text = regex::escape(ch.encode_utf8(&mut buf));
-                        add(&mut members, &text);
-                    }
-                }
+                Some(Some(v)) if v >= 0x80 => match escaped_utf8_char(v, chars, i) {
+                    Some(ch) => ranges.member(&mut members, ch, &class_escape(ch))?,
+                    None => ranges.dropped(chars, *i)?,
+                },
                 Some(Some(v)) => {
-                    let text = format!("\\x{{{v:X}}}");
-                    add(&mut members, &text);
+                    let ch = char::from_u32(v).unwrap_or('\0');
+                    ranges.member(&mut members, ch, &format!("\\x{{{v:X}}}"))?;
                 }
                 None => {}
             }
         } else {
             *i += 1;
             match c {
-                '[' | '&' | '~' => {
-                    let text = format!("\\{c}");
-                    add(&mut members, &text);
-                }
-                '-' if prev_dash => {
-                    add(&mut members, "\\-");
-                }
                 '-' => {
-                    // A range operator (or a literal at either end): it goes
-                    // with the member before it. First in the list it is a
-                    // literal, so no range is pending.
-                    dash = !members.is_empty();
-                    members.push('-');
+                    let at_end = matches!(chars.get(*i), None | Some(']'));
+                    if !at_end && ranges.can_start() {
+                        // The range operator.
+                        ranges.start(&mut members);
+                    } else if !at_end && ranges.after_range {
+                        // GNU: `[a-c-e]`, `[[:alpha:]-z]`.
+                        return Err("Invalid range end".into());
+                    } else {
+                        // A literal `-` (first, last, or a range end).
+                        ranges.member(&mut members, '-', "\\-")?;
+                    }
                 }
                 // A script byte that isn't UTF-8 forms no character: like an
                 // escaped one, it matches nothing, and can't end a range.
-                c if crate::raw::raw_byte(c).is_some() => {
-                    let range_start =
-                        chars.get(*i) == Some(&'-') && chars.get(*i + 1).is_some_and(|c| *c != ']');
-                    if prev_dash || range_start {
-                        return Err("Invalid collation character".into());
-                    }
-                }
-                c => add(&mut members, &c.to_string()),
+                c if crate::raw::raw_byte(c).is_some() => ranges.dropped(chars, *i)?,
+                c => ranges.member(&mut members, c, &class_escape(c))?,
             }
         }
-        prev_dash = dash;
     }
     if !closed {
         // Left open for the regex compiler to report.
@@ -710,6 +699,81 @@ fn translate_bracket(
         out.push_str(&format!("[{members}]"));
     }
     Ok(())
+}
+
+/// Range bookkeeping for [`translate_bracket`].
+#[derive(Default)]
+struct Ranges {
+    /// The last member, if it was a single character that can start a
+    /// range (not a class, and not the end of a range).
+    last: Option<char>,
+    /// The start of a range whose `-` has been read.
+    from: Option<char>,
+    /// The last member ended a range, or was a class (`[:alpha:]` or
+    /// `[=a=]`): a `-` operator can't follow it.
+    after_range: bool,
+}
+
+impl Ranges {
+    fn can_start(&self) -> bool {
+        self.from.is_none() && self.last.is_some()
+    }
+
+    fn start(&mut self, members: &mut String) {
+        self.from = self.last.take();
+        members.push('-');
+    }
+
+    /// Add a single character `ch`, written `text`: a plain member, or the
+    /// end of a pending range, which must not come before its start.
+    fn member(&mut self, members: &mut String, ch: char, text: &str) -> Result<(), String> {
+        if let Some(from) = self.from.take() {
+            if from > ch {
+                return Err("Invalid range end".into());
+            }
+            self.after_range = true;
+        } else {
+            self.last = Some(ch);
+            self.after_range = false;
+        }
+        members.push_str(text);
+        Ok(())
+    }
+
+    /// Add a class like `[:alpha:]` or `[=a=]`, which can't be a range
+    /// endpoint.
+    fn class(&mut self, members: &mut String, text: &str) -> Result<(), String> {
+        if self.from.is_some() {
+            return Err("Invalid range end".into());
+        }
+        self.last = None;
+        self.after_range = true;
+        members.push_str(text);
+        Ok(())
+    }
+
+    /// A member that forms no character (a lone byte above 0x7F) was
+    /// dropped; `chars[next..]` follows it. As a range endpoint it is an
+    /// error (GNU).
+    fn dropped(&mut self, chars: &[char], next: usize) -> Result<(), String> {
+        let range_follows =
+            chars.get(next) == Some(&'-') && chars.get(next + 1).is_some_and(|c| *c != ']');
+        if self.from.is_some() || range_follows {
+            return Err("Invalid collation character".into());
+        }
+        self.last = None;
+        self.after_range = false;
+        Ok(())
+    }
+}
+
+/// A character as a member of a Rust regex class: the characters special
+/// there are escaped.
+fn class_escape(c: char) -> String {
+    match c {
+        '\\' | ']' | '[' | '^' | '-' | '&' | '~' => format!("\\{c}"),
+        _ => c.to_string(),
+    }
 }
 
 /// The character a byte above 0x7F from a bracket escape starts, with the
@@ -768,7 +832,7 @@ mod tests {
             );
         }
         assert_eq!(translate_pattern(r"[\xc3\xa9-\xc3\xab]", false), "[é-ë]");
-        assert_eq!(translate_pattern(r"[-\xff]", false), "[-]");
+        assert_eq!(translate_pattern(r"[-\xff]", false), r"[\-]");
         assert_eq!(translate_pattern(r"[^\xe9]", false), "(?s:.)");
         assert_eq!(translate_pattern(r"[^a\xe9]", false), "[^a]");
     }
@@ -939,6 +1003,32 @@ mod tests {
     fn bre_repetition_without_an_atom_is_literal() {
         assert_eq!(translate_pattern(r"\+a", false), r"\+a");
         assert_eq!(translate_pattern(r"a\{1,\}", false), "a{1,}");
+    }
+
+    #[test]
+    fn bracket_ranges_and_dashes_match_gnu() {
+        // GNU sed 4.9 (C locale, where ranges go by code point).
+        assert_eq!(translate_pattern("[--@]", false), r"[\--@]");
+        assert_eq!(translate_pattern("[!--]", false), r"[!-\-]");
+        assert_eq!(translate_pattern("[--]", false), r"[\-\-]");
+        assert_eq!(translate_pattern("[a-]", false), r"[a\-]");
+        assert_eq!(translate_pattern("[a-c-]", false), r"[a-c\-]");
+        assert_eq!(translate_pattern("[[.-.]-0]", false), r"[\--0]");
+        for p in [
+            "[a--]",
+            "[]--]",
+            "[z-a]",
+            "[a-c-e]",
+            "[--a-c]",
+            "[[:alpha:]-z]",
+            "[[=a=]-z]",
+        ] {
+            assert_eq!(
+                translate_pattern_mode(p, false, false, false).unwrap_err(),
+                "Invalid range end",
+                "{p}"
+            );
+        }
     }
 
     #[test]
