@@ -58,6 +58,7 @@ pub mod cli;
 pub mod command;
 pub mod engine;
 pub mod error;
+mod raw;
 
 pub use cli::Options;
 pub use error::{Error, Result};
@@ -132,6 +133,20 @@ impl Sed {
         self
     }
 
+    /// Reject commands that reach outside the input: `e` and the `e` flag
+    /// of `s` (which run shell commands), and `r`, `R`, `w`, `W` and the
+    /// `w` flag of `s` (which read or write files). Equivalent to
+    /// `--sandbox`. Turn this on for any script you don't trust.
+    ///
+    /// ```rust
+    /// let mut sed = sed_rs::Sed::new("s/.*/id/e").unwrap();
+    /// assert!(sed.sandbox(true).eval("x\n").is_err());
+    /// ```
+    pub fn sandbox(&mut self, yes: bool) -> &mut Self {
+        self.options.sandbox = yes;
+        self
+    }
+
     /// Evaluate the script against the given input string and return
     /// the output as a `String`.
     pub fn eval(&self, input: &str) -> Result<String> {
@@ -140,22 +155,31 @@ impl Sed {
 
     /// Evaluate the script against raw bytes and return the output as
     /// a `String`.
+    ///
+    /// Input that isn't valid UTF-8 is processed byte for byte; invalid
+    /// sequences in the output are replaced with U+FFFD. Use
+    /// [`eval_stream`](Self::eval_stream) to get the output bytes exactly.
     pub fn eval_bytes(&self, input: &[u8]) -> Result<String> {
-        let commands = command::parse(&self.script)?;
-        let engine = engine::Engine::new(commands, &self.options)?;
-        let reader = io::BufReader::new(io::Cursor::new(input));
         let mut output = Vec::new();
-        engine.process_stream(reader, &mut output)?;
+        self.eval_stream(input, &mut output)?;
         Ok(String::from_utf8_lossy(&output).into_owned())
     }
 
     /// Evaluate the script by reading from a [`std::io::Read`] source
     /// and writing to a [`std::io::Write`] sink.
     pub fn eval_stream<R: io::Read, W: io::Write>(&self, reader: R, writer: &mut W) -> Result<()> {
-        let commands = command::parse(&self.script)?;
-        let engine = engine::Engine::new(commands, &self.options)?;
+        let engine = self.engine()?;
         let buf_reader = io::BufReader::new(reader);
         engine.process_stream(buf_reader, writer)
+    }
+
+    /// Compile the script with the current options. A script whose first
+    /// line is `#n` implies [`quiet`](Self::quiet), as POSIX requires.
+    fn engine(&self) -> Result<engine::Engine> {
+        let commands = command::parse(&self.script)?;
+        let mut options = self.options.clone();
+        options.quiet |= command::script_requests_quiet(&self.script);
+        engine::Engine::new(commands, &options)
     }
 }
 
@@ -163,6 +187,10 @@ impl Sed {
 ///
 /// This is the simplest way to use the library. For repeated use with
 /// the same script, prefer [`Sed::new`] to avoid re-parsing.
+///
+/// The script has full sed powers, including running shell commands (`e`,
+/// `s///e`) and reading or writing files (`r`, `w`, ...). For a script
+/// from an untrusted source, use [`Sed`] with [`Sed::sandbox`] instead.
 ///
 /// # Examples
 ///
