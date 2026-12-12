@@ -930,6 +930,9 @@ impl Engine {
                         output.pop();
                     }
                     state.pattern_space = output;
+                    // The output is a whole line now: GNU ends it with the
+                    // delimiter even if the input line had none.
+                    state.chomped = true;
                 }
             },
 
@@ -1198,12 +1201,14 @@ fn backup_name(target: &Path, suffix: &std::ffi::OsStr) -> PathBuf {
 /// Give the temporary file the original's permissions and, where
 /// possible, owner (adapted from sd's atomic write).
 fn copy_owner_and_mode(metadata: &fs::Metadata, file: &fs::File) {
-    file.set_permissions(metadata.permissions()).ok();
+    // Owner first: on Linux a chown clears the setuid and setgid bits, so
+    // setting the mode afterwards keeps them (as GNU sed does).
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, fchown};
         let _ = fchown(file, Some(metadata.uid()), Some(metadata.gid()));
     }
+    file.set_permissions(metadata.permissions()).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -3218,6 +3223,40 @@ mod tests {
         assert_eq!(left("0~3,~2p;n"), "3 5 9 11 ");
         assert_eq!(left("/1/,~4{N;p}"), "1 2 3 4 5 6 10 11 ");
         assert_eq!(left("4,~4p"), "4 5 6 7 8 ");
+    }
+
+    #[test]
+    fn bare_e_ends_its_output_with_a_delimiter() {
+        // GNU sed 4.9, even when the input line had no newline.
+        assert_eq!(run_sed("e", "echo z"), "z\n");
+        assert_eq!(run_sed("N;e", "echo z\necho y"), "z\ny\n");
+        // `s///e` keeps the missing newline.
+        assert_eq!(run_sed("s/x/echo q/e", "x"), "q");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_keeps_the_setgid_bit_as_root() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, "x\n").unwrap();
+        // Only root keeps the bit: for anyone else the kernel (and so GNU
+        // sed too) drops it when the new file is written.
+        if fs::metadata(&path).unwrap().uid() != 0 {
+            return;
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o2755)).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        let engine = Engine::new(command::parse("s/x/y/").unwrap(), &Options::default()).unwrap();
+        engine
+            .run_in_place(std::slice::from_ref(&path), "")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "y\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
     }
 
     #[test]
