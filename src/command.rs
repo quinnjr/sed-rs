@@ -142,7 +142,18 @@ pub struct SedCommand {
 // ---------------------------------------------------------------------------
 
 pub fn parse(script: &str) -> Result<Vec<SedCommand>> {
+    parse_chunks(script, &[])
+}
+
+/// Parse a script joined from several pieces (`-e` expressions, the
+/// positional script), where `chunk_ends` holds the char index of the
+/// newline that ends each piece. GNU sed treats the end of a piece like the
+/// end of the script in one place: `a`, `i` or `c` there is an error
+/// (`-e a -e p`), while followed by a newline inside a piece it adds an
+/// empty line (`1a` newline `p`).
+pub fn parse_chunks(script: &str, chunk_ends: &[usize]) -> Result<Vec<SedCommand>> {
     let mut parser = Parser::new(script);
+    parser.chunk_ends = chunk_ends.to_vec();
     parser.parse_script()
 }
 
@@ -158,6 +169,8 @@ pub fn script_requests_quiet(script: &str) -> bool {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    /// Char indices of the newlines that end script pieces.
+    chunk_ends: Vec<usize>,
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -169,6 +182,7 @@ impl Parser {
         Self {
             chars: input.chars().collect(),
             pos: 0,
+            chunk_ends: Vec::new(),
         }
     }
 
@@ -835,7 +849,16 @@ impl Parser {
     fn parse_text_arg(&mut self) -> Result<String> {
         self.skip_spaces();
         match self.peek() {
-            None | Some('\n') => return err("expected \\ after `a', `c' or `i'"),
+            None => return err("expected \\ after `a', `c' or `i'"),
+            Some('\n') if self.chunk_ends.contains(&self.pos) => {
+                return err("expected \\ after `a', `c' or `i'");
+            }
+            // GNU: a newline right after the command is an empty line of
+            // text, and the next line is the next command.
+            Some('\n') => {
+                self.advance();
+                return Ok("\n".into());
+            }
             Some('\\') => {
                 self.advance();
                 if self.peek() == Some('\n') {
@@ -1446,7 +1469,17 @@ mod tests {
     #[test]
     fn text_commands_need_text() {
         assert!(parse_err("a").contains("expected \\ after"));
-        assert!(parse_err("1i\np").contains("expected \\ after"));
+        // GNU sed 4.9: a newline right after `a`/`i`/`c` is an empty line
+        // of text, but the end of a piece of the script is an error.
+        let cmds = parse("1i\np").unwrap();
+        assert!(matches!(&cmds[0].command, Command::Insert(t) if t == "\n"));
+        assert!(matches!(cmds[1].command, Command::Print));
+        assert!(
+            parse_chunks("a\np\n", &[1])
+                .unwrap_err()
+                .to_string()
+                .contains("expected \\ after")
+        );
         assert!(parse("$a\\").is_ok());
     }
 

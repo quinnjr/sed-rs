@@ -167,6 +167,14 @@ impl Options {
     /// into the second script, while a script file is used as it is, with a
     /// newline added only if it lacks a final one.
     pub fn script_and_files(&self) -> crate::Result<(String, Vec<PathBuf>)> {
+        self.script_chunks_and_files()
+            .map(|(script, _, files)| (script, files))
+    }
+
+    /// [`script_and_files`](Self::script_and_files), plus the char index of
+    /// the newline that ends each `-e` (or positional) script piece, for
+    /// [`command::parse_chunks`](crate::command::parse_chunks).
+    pub fn script_chunks_and_files(&self) -> crate::Result<(String, Vec<usize>, Vec<PathBuf>)> {
         let sources: Vec<ScriptSource> = if self.script_order.is_empty() {
             self.expressions
                 .iter()
@@ -183,11 +191,13 @@ impl Options {
                 return Err(crate::Error::Usage(USAGE.into()));
             };
             let mut script = crate::raw::decode_os(first);
+            let end = script.chars().count();
             script.push('\n');
-            return Ok((script, rest.iter().map(PathBuf::from).collect()));
+            return Ok((script, vec![end], rest.iter().map(PathBuf::from).collect()));
         }
 
         let mut script = String::new();
+        let mut chunk_ends = Vec::new();
         for source in sources {
             match source {
                 // Each -e is one line of script, even an empty one, so
@@ -195,12 +205,15 @@ impl Options {
                 // open by a trailing backslash continues into the next -e.
                 ScriptSource::Expression(s) => {
                     script.push_str(&s);
+                    chunk_ends.push(script.chars().count());
                     script.push('\n');
                 }
                 ScriptSource::File(path) => {
                     let text = read_script_file(&path)?;
                     script.push_str(&text);
                     if !text.ends_with('\n') {
+                        // A file without a final newline ends like an -e.
+                        chunk_ends.push(script.chars().count());
                         script.push('\n');
                     } else if ends_in_continuation(&text) {
                         // A file ending inside a/i/c text (`...\` + newline)
@@ -211,7 +224,11 @@ impl Options {
                 }
             }
         }
-        Ok((script, self.args.iter().map(PathBuf::from).collect()))
+        Ok((
+            script,
+            chunk_ends,
+            self.args.iter().map(PathBuf::from).collect(),
+        ))
     }
 }
 

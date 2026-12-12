@@ -41,12 +41,12 @@ fn main() {
 }
 
 fn run(options: &cli::Options) -> Result<i32> {
-    let (script, files) = options.script_and_files()?;
+    let (script, chunk_ends, files) = options.script_chunks_and_files()?;
 
     let mut options = options.clone();
     options.quiet |= command::script_requests_quiet(&script);
 
-    let commands = command::parse(&script)?;
+    let commands = command::parse_chunks(&script, &chunk_ends)?;
     let engine = engine::Engine::new(commands, &options)?;
 
     match options.in_place {

@@ -144,7 +144,7 @@ Add it as a dependency:
 
 ```toml
 [dependencies]
-sed-rs = "2"
+sed-rs = "3"
 ```
 
 The crate is `sed-rs`; it's imported as `sed_rs`.

@@ -184,6 +184,9 @@ enum RangeState {
     Active {
         end_line: Option<usize>,
     },
+    /// A range starting at a line number that has ended: it can't start
+    /// again.
+    Closed,
 }
 
 /// Output queued for the end of the cycle.
@@ -656,7 +659,7 @@ impl Engine {
             // `c` on a range prints its text once, at the end of the range.
             let in_open_range = matches!(cmd.address.kind, CompiledAddressKind::Range(..))
                 && !cmd.address.negated
-                && state.range[pc] != RangeState::Inactive;
+                && matches!(state.range[pc], RangeState::Active { .. });
 
             match self.execute_one(&cmd.command, in_open_range, state, input, out, ctx)? {
                 Flow::Continue => pc += 1,
@@ -722,7 +725,8 @@ impl Engine {
                     if sub.execute {
                         let output = run_shell(&state.pattern_space)?;
                         state.pattern_space = output;
-                        if state.pattern_space.last() == Some(&b'\n') {
+                        // One trailing record delimiter (NUL with -z) goes.
+                        if state.pattern_space.last() == Some(&self.delimiter()) {
                             state.pattern_space.pop();
                         }
                     }
@@ -902,10 +906,10 @@ impl Engine {
                     out.raw(&output)?;
                 }
                 // `e` with no argument: replace the pattern space with the
-                // output of running it, dropping one trailing newline.
+                // output of running it, dropping one trailing delimiter.
                 None => {
                     let mut output = run_shell(&state.pattern_space)?;
-                    if output.last() == Some(&b'\n') {
+                    if output.last() == Some(&self.delimiter()) {
                         output.pop();
                     }
                     state.pattern_space = output;
@@ -988,9 +992,9 @@ impl Engine {
                     RangeState::Active { end_line } => {
                         // In the range; see whether this line ends it.
                         let (ends, matched) = match (end, end_line) {
-                            (_, Some(last)) => {
-                                (state.line_number >= last, state.line_number <= last)
-                            }
+                            // `addr1,+N`: the cycle that reaches or passes
+                            // the last line (via `N`) is still selected (GNU).
+                            (_, Some(last)) => (state.line_number >= last, true),
                             // A line number we have already passed (via
                             // `N`) ends the range without matching.
                             (CompiledAddress::Line(n), _) => {
@@ -1002,16 +1006,36 @@ impl Engine {
                             (e, _) => (self.addr_matches_line(e, state, input)?, true),
                         };
                         if ends {
-                            state.range[cmd_index] = RangeState::Inactive;
+                            state.range[cmd_index] = Self::range_after_end(start);
                         }
                         matched
                     }
+                    RangeState::Closed => false,
                     RangeState::Inactive => {
-                        if self.addr_matches_line(start, state, input)? {
+                        let line = state.line_number;
+                        let starts = match start {
+                            // A line-number start skipped by `n`/`N` still
+                            // starts the range on the cycle that passes it,
+                            // unless a line-number end has been passed too
+                            // (GNU: `N;N;2,3d` deletes lines 1-3).
+                            CompiledAddress::Line(n) if *n > 0 && line > *n => match end {
+                                CompiledAddress::Line(m) => line <= *m,
+                                _ => true,
+                            },
+                            _ => self.addr_matches_line(start, state, input)?,
+                        };
+                        if !starts {
+                            if let CompiledAddress::Line(n) = start {
+                                if line > *n {
+                                    // Passed for good.
+                                    state.range[cmd_index] = RangeState::Closed;
+                                }
+                            }
+                            false
+                        } else {
                             // Per POSIX the end address is not checked on the
                             // start line, except that a line-number end at or
                             // before it closes the range at once.
-                            let line = state.line_number;
                             let one_line = match end {
                                 CompiledAddress::Line(n) => *n <= line,
                                 CompiledAddress::Following(0) => true,
@@ -1020,7 +1044,9 @@ impl Engine {
                                 CompiledAddress::MultipleOf(n) => *n == 0,
                                 _ => false,
                             };
-                            if !one_line {
+                            if one_line {
+                                state.range[cmd_index] = Self::range_after_end(start);
+                            } else {
                                 let end_line = match end {
                                     CompiledAddress::Following(n) => Some(line.saturating_add(*n)),
                                     _ => None,
@@ -1028,8 +1054,6 @@ impl Engine {
                                 state.range[cmd_index] = RangeState::Active { end_line };
                             }
                             true
-                        } else {
-                            false
                         }
                     }
                 }
@@ -1037,6 +1061,16 @@ impl Engine {
         };
 
         Ok(if addr.negated { !raw } else { raw })
+    }
+
+    /// The state of a range once it ends: one that starts at a line number
+    /// can't start again (its line has passed); others can.
+    fn range_after_end(start: &CompiledAddress) -> RangeState {
+        if matches!(start, CompiledAddress::Line(_)) {
+            RangeState::Closed
+        } else {
+            RangeState::Inactive
+        }
     }
 
     fn addr_matches_line(
@@ -3053,6 +3087,28 @@ mod tests {
     }
 
     #[test]
+    fn ranges_over_lines_skipped_by_n_match_gnu() {
+        let seq = |n: usize| (1..=n).map(|i| format!("{i}\n")).collect::<String>();
+        let left = |script: &str, n: usize| run_sed(script, &seq(n)).replace('\n', " ");
+        // GNU sed 4.9 (seq 12 unless noted).
+        assert_eq!(left("N;2,+1d", 7), "5 6 7 ");
+        assert_eq!(left("N;N;2,+2d", 9), "7 8 9 ");
+        assert_eq!(left("N;N;2,3d", 12), "4 5 6 7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;2,5d", 12), "4 5 6 7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;4,5d", 12), "1 2 3 4 5 6 7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;5,6d", 12), "1 2 3 7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;2,/7/d", 12), "10 11 12 ");
+        assert_eq!(left("N;N;2,~2d", 12), "7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;5,+1d", 12), "1 2 3 10 11 12 ");
+        assert_eq!(left("N;N;1,2d", 12), "1 2 3 4 5 6 7 8 9 10 11 12 ");
+        assert_eq!(left("$!N;3,4d", 12), "1 2 5 6 7 8 9 10 11 12 ");
+        assert_eq!(left("N;N;2p", 6), "1 2 3 4 5 6 ");
+        // Unchanged: an exact start, and an end before the start.
+        assert_eq!(run_sed_opts("5,3p", &seq(7), true), "5\n");
+        assert_eq!(run_sed_opts("2,3p", &seq(7), true), "2\n3\n");
+    }
+
+    #[test]
     fn huge_relative_range_end_does_not_overflow() {
         assert_eq!(
             run_sed_opts("1,+18446744073709551615p", "a\nb\n", true),
@@ -3162,6 +3218,9 @@ mod tests {
         assert_eq!(run("N;s/$/</Mg", "a\nb\0c\0"), "a\nb<\0c<\0");
         assert_eq!(run("N;s/a.b/X/M", "a\0b\0"), "a\0b\0");
         assert_eq!(run("N;s/a[^x]b/X/M", "a\0b\0"), "a\0b\0");
+        // `e` and `s///e` drop one trailing NUL from the output.
+        assert_eq!(run(r#"s/x/printf "a\\0"/e"#, "x\0"), "a\0");
+        assert_eq!(run("e", "echo a\0"), "a\n\0");
         // R reads NUL-terminated lines.
         let dir = tempfile::tempdir().unwrap();
         let rf = temp_file(dir.path(), "rf", "R1\0R2\0");
