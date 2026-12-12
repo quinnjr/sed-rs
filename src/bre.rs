@@ -486,7 +486,9 @@ fn is_zero_interval(q: &str) -> bool {
 /// byte-wise in UTF-8: not negated, and only single ASCII characters (no
 /// ranges, no `[:class:]`); see [`Translated::char_steps`].
 fn is_simple_bracket(bracket: &[char]) -> bool {
-    let inner = &bracket[1..bracket.len().saturating_sub(1)];
+    let Some(inner) = bracket.get(1..bracket.len().saturating_sub(1)) else {
+        return false;
+    };
     if inner.first() == Some(&'^') || inner.iter().any(|c| !c.is_ascii()) {
         return false;
     }
@@ -669,13 +671,9 @@ fn translate_bracket(
         }
     }
     if !closed {
-        // Left open for the regex compiler to report.
-        out.push('[');
-        if negated {
-            out.push('^');
-        }
-        out.push_str(&members);
-        return Ok(());
+        // GNU's message; reachable when an escaped `[` delimiter leaves a
+        // bare `[` (`s[\[[X[`), or `\c]` eats the closing bracket.
+        return Err("Unmatched [, [^, [:, [., or [=".into());
     }
     if negated {
         // A negated class matches one whole character not listed. Bytes that
@@ -977,7 +975,13 @@ mod tests {
         assert_eq!(translate_pattern("[!--]", false), r"[!-\-]");
         assert_eq!(translate_pattern(r"[\d]", false), "[d]");
         // GNU reads `\c]` as a control character, leaving the class open.
-        assert_eq!(translate_pattern(r"[\c]", false), r"[\x{1D}");
+        assert_eq!(
+            translate_pattern_mode(r"[\c]", false, false, false).unwrap_err(),
+            "Unmatched [, [^, [:, [., or [="
+        );
+        // A lone `[` (from an escaped `[` delimiter) is the same error.
+        assert!(translate_pattern_mode("[", false, false, false).is_err());
+        assert!(translate_pattern_mode("a[", true, false, false).is_err());
         assert_eq!(translate_pattern(r"[\x]", false), "[x]");
         assert_eq!(translate_pattern("[[.a.]]", false), "[a]");
         assert_eq!(translate_pattern("[[=-=]]", false), r"[\-]");

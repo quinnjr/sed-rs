@@ -3231,6 +3231,14 @@ mod tests {
     }
 
     #[test]
+    fn escaped_bracket_delimiter_is_an_error_not_a_panic() {
+        for script in [r"s[\[[X[", r"s[a\[[X[", r"\[\[[p"] {
+            let msg = script_err(script).to_string();
+            assert!(msg.contains("Unmatched ["), "{script}: {msg}");
+        }
+    }
+
+    #[test]
     fn bare_e_ends_its_output_with_a_delimiter() {
         // GNU sed 4.9, even when the input line had no newline.
         assert_eq!(run_sed("e", "echo z"), "z\n");
